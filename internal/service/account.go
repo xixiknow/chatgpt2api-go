@@ -24,11 +24,14 @@ const codexClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
 type AccountService struct {
 	repo  *repository.Repository
 	proxy *ProxyService
+	logs  *LogService
 }
 
 func NewAccountService(repo *repository.Repository, proxy *ProxyService) *AccountService {
 	return &AccountService{repo: repo, proxy: proxy}
 }
+
+func (s *AccountService) SetLogger(logs *LogService) { s.logs = logs }
 
 func (s *AccountService) List(ctx context.Context, page int, pageSize int, query string, accountType string, status string) ([]repository.Account, int64, []string, error) {
 	return s.repo.AccountPage(ctx, page, pageSize, query, accountType, status)
@@ -67,6 +70,9 @@ func (s *AccountService) Add(ctx context.Context, items []repository.Account) (i
 		return 0, 0, 0, nil, err
 	}
 	refreshed, refreshErrors := s.Refresh(ctx, itemTokens(items))
+	if s.logs != nil && (added > 0 || skipped > 0) {
+		s.logs.AccountEvent("导入账号", "success", map[string]any{"added": added, "updated": skipped, "refreshed": refreshed, "errors": len(refreshErrors)})
+	}
 	return added, skipped, refreshed, refreshErrors, nil
 }
 
@@ -75,7 +81,11 @@ func (s *AccountService) Delete(ctx context.Context, tokens []string) (int64, er
 	for _, token := range tokens {
 		emails = append(emails, tokenEmail(token))
 	}
-	return s.repo.DeleteAccounts(ctx, emails)
+	removed, err := s.repo.DeleteAccounts(ctx, emails)
+	if err == nil && removed > 0 && s.logs != nil {
+		s.logs.AccountEvent("删除账号", "success", map[string]any{"removed": removed, "emails": emails})
+	}
+	return removed, err
 }
 
 func (s *AccountService) Update(ctx context.Context, token string, values map[string]any) (repository.Account, error) {
@@ -138,7 +148,27 @@ func (s *AccountService) RefreshQuota(ctx context.Context, token string) (reposi
 }
 
 func (s *AccountService) RecordTextError(ctx context.Context, token string, err error) {
+	if resetAt, ok := chatgpt.RateLimitResetAt(err); ok {
+		s.RecordRateLimit(ctx, token, resetAt, err.Error())
+		return
+	}
 	s.recordRefreshError(ctx, token, err.Error())
+}
+
+func (s *AccountService) RecordRateLimit(ctx context.Context, token string, resetAt time.Time, message string) {
+	email := tokenEmail(token)
+	if s.proxy.config.Account.AutoRemoveRateLimited {
+		s.Delete(ctx, []string{token})
+		if s.logs != nil {
+			s.logs.AccountEvent("自动移除限流账号", "success", map[string]any{"email": email, "error": message})
+		}
+		return
+	}
+	resetStr := resetAt.UTC().Format(time.RFC3339)
+	s.repo.UpdateAccount(ctx, email, map[string]any{"status": "限流", "quota": 0, "remaining": 0, "reset_after": &resetStr, "last_error": message})
+	if s.logs != nil {
+		s.logs.AccountEvent("账号触发限流", "failed", map[string]any{"email": email, "reset_after": resetStr, "error": message})
+	}
 }
 
 func (s *AccountService) ImageToken(ctx context.Context, routes []string, plans []string) (string, error) {
@@ -351,6 +381,10 @@ func (s *AccountService) remoteInfo(ctx context.Context, token string) (reposito
 	}
 	item.Quota, item.Remaining, item.ResetAfter = remaining, remaining, stringPointer(resetAfter)
 	if remaining == 0 {
+		if s.proxy.config.Account.AutoRemoveRateLimited {
+			s.Delete(ctx, []string{active})
+			return repository.Account{}, nil
+		}
 		item.Status = "限流"
 	} else {
 		item.Status = "正常"
@@ -397,11 +431,18 @@ func (s *AccountService) recordRefreshError(ctx context.Context, token string, m
 }
 
 func (s *AccountService) RemoveInvalid(ctx context.Context, token string) {
+	email := tokenEmail(token)
 	if s.proxy.config.Account.AutoRemoveInvalid {
 		s.Delete(ctx, []string{token})
+		if s.logs != nil {
+			s.logs.AccountEvent("自动移除失效账号", "failed", map[string]any{"email": email})
+		}
 		return
 	}
-	s.repo.UpdateAccount(ctx, tokenEmail(token), map[string]any{"status": "异常", "quota": 0})
+	s.repo.UpdateAccount(ctx, email, map[string]any{"status": "异常", "quota": 0})
+	if s.logs != nil {
+		s.logs.AccountEvent("标记账号异常", "failed", map[string]any{"email": email})
+	}
 }
 
 func invalidTokenError(err error) bool {

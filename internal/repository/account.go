@@ -31,6 +31,8 @@ type Account struct {
 	LastError     *string `gorm:"type:text"`
 	CreatedAt     string  `gorm:"size:32;not null"`
 	ImageInflight int     `gorm:"not null;default:0"`
+	Password      string  `gorm:"type:text;not null;default:''"`
+	MailboxJSON   string  `gorm:"type:text;not null;default:''"`
 }
 
 func (Account) TableName() string { return "accounts" }

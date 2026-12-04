@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/basketikun/chatgpt2api/internal/protocol"
 	"github.com/google/uuid"
 	_ "golang.org/x/image/bmp"
 	_ "golang.org/x/image/tiff"
@@ -122,7 +123,8 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 	}
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
-	conversationID, current, messageID := "", "", ""
+	conversationID, current, emittedClean, messageID := "", "", "", ""
+	sanitizer := protocol.NewMarkupSanitizer()
 	eventCounts := map[string]int{}
 	channels := map[string]bool{}
 	upstreamError := ""
@@ -141,6 +143,7 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 			eventCounts["invalid_json"]++
 			continue
 		}
+		sanitizer.CollectReferences(event)
 		eventType, _ := event["type"].(string)
 		if eventType == "" {
 			eventType = "event"
@@ -197,11 +200,15 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 		if text == current {
 			continue
 		}
-		next := text
-		if strings.HasPrefix(text, current) {
-			next = strings.TrimPrefix(text, current)
-		}
 		current = text
+		clean := sanitizer.Sanitize(current, false)
+		next := clean
+		if strings.HasPrefix(clean, emittedClean) {
+			next = strings.TrimPrefix(clean, emittedClean)
+		} else if clean == emittedClean {
+			next = ""
+		}
+		emittedClean = clean
 		if next != "" && delta != nil {
 			if err := delta(next); err != nil {
 				return conversationID, messageID, err
@@ -210,6 +217,17 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 	}
 	if err := scanner.Err(); err != nil {
 		return conversationID, messageID, err
+	}
+	if final := sanitizer.Sanitize(current, true); final != emittedClean {
+		next := final
+		if strings.HasPrefix(final, emittedClean) {
+			next = strings.TrimPrefix(final, emittedClean)
+		}
+		if next != "" && delta != nil {
+			if err := delta(next); err != nil {
+				return conversationID, messageID, err
+			}
+		}
 	}
 	if current == "" && requireText {
 		return conversationID, messageID, fmt.Errorf("ChatGPT SSE completed without assistant text: conversation_id=%s, events=%v, assistant_channels=%v, upstream_error=%s", defaultConversationID(conversationID), eventCounts, channels, defaultUpstreamError(upstreamError))

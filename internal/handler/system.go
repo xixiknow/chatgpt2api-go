@@ -10,13 +10,16 @@ import (
 )
 
 type SystemHandler struct {
-	config *config.Config
-	proxy  *service.ProxyService
+	config   *config.Config
+	proxy    *service.ProxyService
+	upscaler *service.UpscaleService
 }
 
 func NewSystemHandler(config *config.Config, proxy *service.ProxyService) *SystemHandler {
-	return &SystemHandler{config: config, proxy: proxy}
+	return &SystemHandler{config: config, proxy: proxy, upscaler: service.NewUpscaleService(config, proxy)}
 }
+
+func (h *SystemHandler) SetUpscaler(u *service.UpscaleService) { h.upscaler = u }
 
 func (h *SystemHandler) RegisterVersion(router *gin.Engine) { router.GET("/version", h.version) }
 
@@ -25,6 +28,11 @@ func (h *SystemHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.POST("/settings", h.updateSettings)
 	router.POST("/proxy/test", h.testProxy)
 	router.POST("/proxy/clearance/test", h.testClearance)
+	router.POST("/upscale/test", h.testUpscale)
+}
+
+func (h *SystemHandler) testUpscale(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"result": h.upscaler.Test(c.Request.Context())})
 }
 
 func (h *SystemHandler) testProxy(c *gin.Context) {

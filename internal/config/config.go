@@ -21,11 +21,13 @@ type Config struct {
 	DefaultModel   string          `yaml:"default_upstream_model_name" json:"default_upstream_model_name"`
 	ThinkingEffort string          `yaml:"default_thinking_effort" json:"default_thinking_effort"`
 	ImageModelName string          `yaml:"image_model_name" json:"image_model_name"`
-	Account        AccountSettings `yaml:"account" json:"account"`
-	Image          ImageSettings   `yaml:"image" json:"image"`
-	ProxyRuntime   ProxyRuntime    `yaml:"proxy_runtime" json:"proxy_runtime"`
-	Cache          CacheSettings   `yaml:"chat_completion_cache" json:"chat_completion_cache"`
-	MaxUploadMB    int64           `yaml:"max_upload_mb" json:"max_upload_mb"`
+	Account        AccountSettings  `yaml:"account" json:"account"`
+	Image          ImageSettings    `yaml:"image" json:"image"`
+	ProxyRuntime   ProxyRuntime     `yaml:"proxy_runtime" json:"proxy_runtime"`
+	Cache          CacheSettings    `yaml:"chat_completion_cache" json:"chat_completion_cache"`
+	Security       SecuritySettings `yaml:"security" json:"security"`
+	Backup         BackupSettings   `yaml:"backup" json:"backup"`
+	MaxUploadMB    int64            `yaml:"max_upload_mb" json:"max_upload_mb"`
 	Port           string          `yaml:"-" json:"-"`
 	Bind           string          `yaml:"-" json:"-"`
 	Version        string          `yaml:"-" json:"-"`
@@ -40,20 +42,77 @@ const defaultImageModelName = "gpt-image-2.6"
 type AccountSettings struct {
 	RefreshIntervalMinute int  `yaml:"refresh_interval_minute" json:"refresh_interval_minute"`
 	AutoRemoveInvalid     bool `yaml:"auto_remove_invalid" json:"auto_remove_invalid"`
+	AutoRemoveRateLimited bool `yaml:"auto_remove_rate_limited" json:"auto_remove_rate_limited"`
 	RemoveConversation    bool `yaml:"remove_conversation_after_result" json:"remove_conversation_after_result"`
 }
 
 type ImageSettings struct {
-	RetentionDays          int          `yaml:"retention_days" json:"retention_days"`
-	PollTimeoutSeconds     int          `yaml:"poll_timeout_secs" json:"poll_timeout_secs"`
-	PollIntervalSeconds    float64      `yaml:"poll_interval_secs" json:"poll_interval_secs"`
-	PollInitialWaitSeconds float64      `yaml:"poll_initial_wait_secs" json:"poll_initial_wait_secs"`
-	AccountConcurrency     int          `yaml:"account_concurrency" json:"account_concurrency"`
-	AccountRetries         int          `yaml:"account_retries" json:"account_retries"`
-	CodexModel             string       `yaml:"codex_model" json:"codex_model"`
-	CodexImageModel        string       `yaml:"codex_image_model" json:"codex_image_model"`
-	MinFreeMB              int          `yaml:"min_free_mb" json:"min_free_mb"`
-	Storage                ImageStorage `yaml:"storage" json:"storage"`
+	RetentionDays            int             `yaml:"retention_days" json:"retention_days"`
+	CleanupProtectGallery    bool            `yaml:"cleanup_protect_gallery" json:"cleanup_protect_gallery"`
+	CleanupProtectUserImages bool            `yaml:"cleanup_protect_user_images" json:"cleanup_protect_user_images"`
+	PollTimeoutSeconds       int             `yaml:"poll_timeout_secs" json:"poll_timeout_secs"`
+	PollIntervalSeconds      float64         `yaml:"poll_interval_secs" json:"poll_interval_secs"`
+	PollInitialWaitSeconds   float64         `yaml:"poll_initial_wait_secs" json:"poll_initial_wait_secs"`
+	AccountConcurrency       int             `yaml:"account_concurrency" json:"account_concurrency"`
+	AccountRetries           int             `yaml:"account_retries" json:"account_retries"`
+	CodexModel               string          `yaml:"codex_model" json:"codex_model"`
+	CodexImageModel          string          `yaml:"codex_image_model" json:"codex_image_model"`
+	MinFreeMB                int             `yaml:"min_free_mb" json:"min_free_mb"`
+	Storage                  ImageStorage    `yaml:"storage" json:"storage"`
+	Upscale                  UpscaleSettings `yaml:"upscale" json:"upscale"`
+}
+
+type UpscaleSettings struct {
+	Engine          string  `yaml:"engine" json:"engine"`
+	FallbackBuiltin bool    `yaml:"fallback_builtin" json:"fallback_builtin"`
+	HTTPURL         string  `yaml:"http_url" json:"http_url"`
+	HTTPAPIKey      string  `yaml:"http_api_key" json:"-"`
+	HTTPModel       string  `yaml:"http_model" json:"http_model"`
+	TimeoutSeconds  int     `yaml:"timeout_secs" json:"timeout_secs"`
+	CLIPath         string  `yaml:"cli_path" json:"cli_path"`
+	CLIModel        string  `yaml:"cli_model" json:"cli_model"`
+	CLIArgs         string  `yaml:"cli_args" json:"cli_args"`
+	BuiltinSharpen  float64 `yaml:"builtin_sharpen" json:"builtin_sharpen"`
+}
+
+type SecuritySettings struct {
+	SensitiveWords []string         `yaml:"sensitive_words" json:"sensitive_words"`
+	AIReview       AIReviewSettings `yaml:"ai_review" json:"ai_review"`
+}
+
+type AIReviewSettings struct {
+	Enabled bool   `yaml:"enabled" json:"enabled"`
+	BaseURL string `yaml:"base_url" json:"base_url"`
+	APIKey  string `yaml:"api_key" json:"-"`
+	Model   string `yaml:"model" json:"model"`
+	Prompt  string `yaml:"prompt" json:"prompt"`
+}
+
+type BackupSettings struct {
+	Enabled         bool                  `yaml:"enabled" json:"enabled"`
+	Provider        string                `yaml:"provider" json:"provider"`
+	AccountID       string                `yaml:"account_id" json:"account_id"`
+	Endpoint        string                `yaml:"endpoint" json:"endpoint"`
+	AccessKeyID     string                `yaml:"access_key_id" json:"access_key_id"`
+	SecretAccessKey string                `yaml:"secret_access_key" json:"-"`
+	Bucket          string                `yaml:"bucket" json:"bucket"`
+	Prefix          string                `yaml:"prefix" json:"prefix"`
+	IntervalMinutes int                   `yaml:"interval_minutes" json:"interval_minutes"`
+	RotationKeep    int                   `yaml:"rotation_keep" json:"rotation_keep"`
+	Encrypt         bool                  `yaml:"encrypt" json:"encrypt"`
+	Passphrase      string                `yaml:"passphrase" json:"-"`
+	Include         BackupIncludeSettings `yaml:"include" json:"include"`
+}
+
+type BackupIncludeSettings struct {
+	Config        bool `yaml:"config" json:"config"`
+	Accounts      bool `yaml:"accounts" json:"accounts"`
+	APIKeys       bool `yaml:"api_keys" json:"api_keys"`
+	Conversations bool `yaml:"conversations" json:"conversations"`
+	Gallery       bool `yaml:"gallery" json:"gallery"`
+	CDKs          bool `yaml:"cdks" json:"cdks"`
+	Logs          bool `yaml:"logs" json:"logs"`
+	Images        bool `yaml:"images" json:"images"`
 }
 
 type ImageStorage struct {
@@ -99,7 +158,22 @@ func Load(path string) (*Config, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	cfg := &Config{DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", path: path, raw: map[string]any{}, Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: true}, Image: ImageSettings{RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500, Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"}}, Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true}}
+	cfg := &Config{
+		DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", path: path, raw: map[string]any{},
+		Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: true},
+		Image: ImageSettings{
+			RetentionDays: 30, CleanupProtectGallery: true, CleanupProtectUserImages: true,
+			PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10,
+			AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500,
+			Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"},
+			Upscale: UpscaleSettings{Engine: "auto", FallbackBuiltin: true, TimeoutSeconds: 120, CLIModel: "realesrgan-x4plus", BuiltinSharpen: 0.65},
+		},
+		Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true},
+		Backup: BackupSettings{
+			Provider: "cloudflare_r2", Prefix: "backups", IntervalMinutes: 360, RotationKeep: 10,
+			Include: BackupIncludeSettings{Config: true, Accounts: true, APIKeys: true, Conversations: true, Gallery: true, CDKs: true},
+		},
+	}
 	if len(data) > 0 {
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, err
@@ -170,8 +244,25 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	if account == nil {
 		account = map[string]any{}
 	}
-	imageFields := map[string]string{"image_retention_days": "retention_days", "image_poll_timeout_secs": "poll_timeout_secs", "image_poll_interval_secs": "poll_interval_secs", "image_poll_initial_wait_secs": "poll_initial_wait_secs", "image_account_concurrency": "account_concurrency", "image_account_retries": "account_retries", "image_codex_model": "codex_model", "image_codex_image_model": "codex_image_model", "image_min_free_mb": "min_free_mb"}
-	accountFields := map[string]string{"refresh_account_interval_minute": "refresh_interval_minute", "auto_remove_invalid_accounts": "auto_remove_invalid", "remove_conversation_after_result": "remove_conversation_after_result"}
+	imageFields := map[string]string{
+		"image_retention_days":         "retention_days",
+		"cleanup_protect_gallery":      "cleanup_protect_gallery",
+		"cleanup_protect_user_images":  "cleanup_protect_user_images",
+		"image_poll_timeout_secs":      "poll_timeout_secs",
+		"image_poll_interval_secs":     "poll_interval_secs",
+		"image_poll_initial_wait_secs": "poll_initial_wait_secs",
+		"image_account_concurrency":    "account_concurrency",
+		"image_account_retries":        "account_retries",
+		"image_codex_model":            "codex_model",
+		"image_codex_image_model":      "codex_image_model",
+		"image_min_free_mb":            "min_free_mb",
+	}
+	accountFields := map[string]string{
+		"refresh_account_interval_minute":    "refresh_interval_minute",
+		"auto_remove_invalid_accounts":       "auto_remove_invalid",
+		"auto_remove_rate_limited_accounts":  "auto_remove_rate_limited",
+		"remove_conversation_after_result":   "remove_conversation_after_result",
+	}
 	for field, key := range imageFields {
 		if value, ok := values[field]; ok {
 			image[key] = value
@@ -195,11 +286,29 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 		image["storage"] = value
 		delete(values, "image_storage")
 	}
+	if value, ok := values["image_upscale"]; ok {
+		if upscale, ok := value.(map[string]any); ok {
+			previous, _ := image["upscale"].(map[string]any)
+			if upscale["http_api_key"] == nil || upscale["http_api_key"] == "" {
+				if upscale["has_http_api_key"] == true && previous != nil {
+					upscale["http_api_key"] = previous["http_api_key"]
+				}
+			}
+			delete(upscale, "has_http_api_key")
+		}
+		image["upscale"] = value
+		delete(values, "image_upscale")
+	}
 	c.raw["image"], c.raw["account"] = image, account
 	for key, value := range values {
 		if key != "api-key" {
-			if key == "proxy_runtime" {
+			switch key {
+			case "proxy_runtime":
 				value = preserveClearance(c.raw[key], value)
+			case "security":
+				value = preserveSecurity(c.raw[key], value)
+			case "backup":
+				value = preserveBackup(c.raw[key], value)
 			}
 			c.raw[key] = value
 		}
@@ -211,11 +320,24 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	if err := os.WriteFile(c.path, data, 0600); err != nil {
 		return nil, err
 	}
-	var current Config
+	current := Config{
+		DefaultModel: "auto", ThinkingEffort: "auto",
+		Image: ImageSettings{
+			RetentionDays: 30, CleanupProtectGallery: true, CleanupProtectUserImages: true,
+			PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10,
+			AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500,
+			Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"},
+			Upscale: UpscaleSettings{Engine: "auto", FallbackBuiltin: true, TimeoutSeconds: 120, CLIModel: "realesrgan-x4plus", BuiltinSharpen: 0.65},
+		},
+		Backup: BackupSettings{
+			Provider: "cloudflare_r2", Prefix: "backups", IntervalMinutes: 360, RotationKeep: 10,
+			Include: BackupIncludeSettings{Config: true, Accounts: true, APIKeys: true, Conversations: true, Gallery: true, CDKs: true},
+		},
+	}
 	if err := yaml.Unmarshal(data, &current); err != nil {
 		return nil, err
 	}
-	c.Proxy, c.BaseURL, c.SystemPrompt, c.DefaultModel, c.ThinkingEffort, c.Account, c.Image, c.ProxyRuntime, c.Cache = current.Proxy, current.BaseURL, current.SystemPrompt, current.DefaultModel, current.ThinkingEffort, current.Account, current.Image, current.ProxyRuntime, current.Cache
+	c.Proxy, c.BaseURL, c.SystemPrompt, c.DefaultModel, c.ThinkingEffort, c.Account, c.Image, c.ProxyRuntime, c.Cache, c.Security, c.Backup = current.Proxy, current.BaseURL, current.SystemPrompt, current.DefaultModel, current.ThinkingEffort, current.Account, current.Image, current.ProxyRuntime, current.Cache, current.Security, current.Backup
 	c.ImageModelName = current.ImageModelName
 	if current.MaxUploadMB > 0 {
 		c.MaxUploadMB = current.MaxUploadMB
@@ -232,6 +354,8 @@ func (c *Config) publicLocked() map[string]any {
 	delete(result, "account")
 	result["image_model_name"] = c.ImageModelName
 	result["image_retention_days"] = c.Image.RetentionDays
+	result["cleanup_protect_gallery"] = c.Image.CleanupProtectGallery
+	result["cleanup_protect_user_images"] = c.Image.CleanupProtectUserImages
 	result["image_poll_timeout_secs"] = c.Image.PollTimeoutSeconds
 	result["image_poll_interval_secs"] = c.Image.PollIntervalSeconds
 	result["image_poll_initial_wait_secs"] = c.Image.PollInitialWaitSeconds
@@ -242,6 +366,7 @@ func (c *Config) publicLocked() map[string]any {
 	result["image_min_free_mb"] = c.Image.MinFreeMB
 	result["refresh_account_interval_minute"] = c.Account.RefreshIntervalMinute
 	result["auto_remove_invalid_accounts"] = c.Account.AutoRemoveInvalid
+	result["auto_remove_rate_limited_accounts"] = c.Account.AutoRemoveRateLimited
 	result["remove_conversation_after_result"] = c.Account.RemoveConversation
 	storage := map[string]any{}
 	data, _ := yaml.Marshal(c.Image.Storage)
@@ -249,6 +374,31 @@ func (c *Config) publicLocked() map[string]any {
 	storage["has_webdav_password"] = c.Image.Storage.WebDAVPassword != ""
 	delete(storage, "webdav_password")
 	result["image_storage"] = storage
+	upscale := map[string]any{}
+	upData, _ := yaml.Marshal(c.Image.Upscale)
+	yaml.Unmarshal(upData, &upscale)
+	upscale["has_http_api_key"] = c.Image.Upscale.HTTPAPIKey != ""
+	delete(upscale, "http_api_key")
+	result["image_upscale"] = upscale
+	security := map[string]any{}
+	secData, _ := yaml.Marshal(c.Security)
+	yaml.Unmarshal(secData, &security)
+	if review, ok := security["ai_review"].(map[string]any); ok {
+		review["has_api_key"] = c.Security.AIReview.APIKey != ""
+		delete(review, "api_key")
+	}
+	if security["sensitive_words"] == nil {
+		security["sensitive_words"] = []string{}
+	}
+	result["security"] = security
+	backup := map[string]any{}
+	bakData, _ := yaml.Marshal(c.Backup)
+	yaml.Unmarshal(bakData, &backup)
+	backup["has_secret_access_key"] = c.Backup.SecretAccessKey != ""
+	backup["has_passphrase"] = c.Backup.Passphrase != ""
+	delete(backup, "secret_access_key")
+	delete(backup, "passphrase")
+	result["backup"] = backup
 	maskSecrets(result)
 	return result
 }
@@ -290,6 +440,40 @@ func preserveClearance(current any, incoming any) any {
 	}
 	delete(clearance, "has_cf_cookies")
 	delete(clearance, "has_cf_clearance")
+	return next
+}
+
+func preserveSecurity(current any, incoming any) any {
+	next, ok := incoming.(map[string]any)
+	if !ok {
+		return incoming
+	}
+	previous, _ := current.(map[string]any)
+	prevReview, _ := previous["ai_review"].(map[string]any)
+	review, _ := next["ai_review"].(map[string]any)
+	if review != nil {
+		if (review["api_key"] == nil || review["api_key"] == "") && review["has_api_key"] == true && prevReview != nil {
+			review["api_key"] = prevReview["api_key"]
+		}
+		delete(review, "has_api_key")
+	}
+	return next
+}
+
+func preserveBackup(current any, incoming any) any {
+	next, ok := incoming.(map[string]any)
+	if !ok {
+		return incoming
+	}
+	previous, _ := current.(map[string]any)
+	if (next["secret_access_key"] == nil || next["secret_access_key"] == "") && next["has_secret_access_key"] == true && previous != nil {
+		next["secret_access_key"] = previous["secret_access_key"]
+	}
+	if (next["passphrase"] == nil || next["passphrase"] == "") && next["has_passphrase"] == true && previous != nil {
+		next["passphrase"] = previous["passphrase"]
+	}
+	delete(next, "has_secret_access_key")
+	delete(next, "has_passphrase")
 	return next
 }
 

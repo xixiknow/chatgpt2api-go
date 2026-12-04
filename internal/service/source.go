@@ -111,11 +111,11 @@ func (s *SourceService) runCPAImport(pool repository.CPA, names []string) {
 	ctx := context.Background()
 	pool.ImportJob.Status = "running"
 	s.repo.SaveCPA(ctx, pool)
-	tokens := []string{}
+	imported := []repository.Account{}
 	type result struct {
-		name  string
-		token string
-		err   error
+		name    string
+		account repository.Account
+		err     error
 	}
 	results := make(chan result, len(names))
 	semaphore := make(chan struct{}, min(16, len(names)))
@@ -126,8 +126,8 @@ func (s *SourceService) runCPAImport(pool repository.CPA, names []string) {
 			defer wait.Done()
 			semaphore <- struct{}{}
 			defer func() { <-semaphore }()
-			token, err := s.fetchCPAToken(ctx, pool, name)
-			results <- result{name: name, token: token, err: err}
+			account, err := s.fetchCPAAccount(ctx, pool, name)
+			results <- result{name: name, account: account, err: err}
 		}(name)
 	}
 	go func() {
@@ -139,53 +139,53 @@ func (s *SourceService) runCPAImport(pool repository.CPA, names []string) {
 			pool.ImportJob.Errors = append(pool.ImportJob.Errors, map[string]any{"name": item.name, "error": item.err.Error()})
 			pool.ImportJob.Failed++
 		} else {
-			tokens = append(tokens, item.token)
+			imported = append(imported, item.account)
 		}
 		pool.ImportJob.Completed++
 		pool.ImportJob.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		s.repo.SaveCPA(ctx, pool)
 	}
-	if len(tokens) == 0 {
+	if len(imported) == 0 {
 		pool.ImportJob.Status = "failed"
 		pool.ImportJob.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		s.repo.SaveCPA(ctx, pool)
 		return
 	}
-	accounts := make([]repository.Account, 0, len(tokens))
-	for _, token := range tokens {
-		accounts = append(accounts, repository.Account{AccessToken: token})
-	}
-	added, skipped, refreshed, _, _ := s.accounts.Add(ctx, accounts)
+	added, skipped, refreshed, _, _ := s.accounts.Add(ctx, imported)
 	pool.ImportJob.Added, pool.ImportJob.Skipped, pool.ImportJob.Refreshed = added, skipped, refreshed
 	pool.ImportJob.Status = "completed"
 	pool.ImportJob.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	s.repo.SaveCPA(ctx, pool)
 }
 
-func (s *SourceService) fetchCPAToken(ctx context.Context, pool repository.CPA, name string) (string, error) {
+func (s *SourceService) fetchCPAAccount(ctx context.Context, pool repository.CPA, name string) (repository.Account, error) {
 	endpoint := strings.TrimSuffix(pool.BaseURL, "/") + "/v0/management/auth-files/download?" + url.Values{"name": {name}}.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return "", err
+		return repository.Account{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+pool.SecretKey)
 	response, err := s.proxy.Client("", false, false).Do(req)
 	if err != nil {
-		return "", err
+		return repository.Account{}, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return "", fmt.Errorf("HTTP %d", response.StatusCode)
+		return repository.Account{}, fmt.Errorf("HTTP %d", response.StatusCode)
 	}
 	var payload map[string]any
 	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
-		return "", err
+		return repository.Account{}, err
 	}
-	token, _ := payload["access_token"].(string)
+	token := firstCredential(payload, "access_token", "accessToken", "token")
 	if token == "" {
-		return "", errors.New("missing access_token")
+		return repository.Account{}, errors.New("missing access_token")
 	}
-	return token, nil
+	return repository.Account{
+		AccessToken:  token,
+		RefreshToken: firstCredential(payload, "refresh_token", "refreshToken"),
+		IDToken:      firstCredential(payload, "id_token", "idToken"),
+	}, nil
 }
 
 func (s *SourceService) SubGroups(ctx context.Context, sub repository.Sub) ([]map[string]any, error) {
@@ -249,7 +249,7 @@ func (s *SourceService) runSubImport(sub repository.Sub, ids []string, all bool,
 		if len(batch) == 0 {
 			break
 		}
-		tokens, importErrors, err := s.fetchSubTokens(ctx, sub, batch)
+		accounts, importErrors, err := s.fetchSubAccounts(ctx, sub, batch)
 		if err != nil {
 			for _, id := range batch {
 				job.Errors = append(job.Errors, map[string]any{"name": id, "error": err.Error()})
@@ -257,14 +257,10 @@ func (s *SourceService) runSubImport(sub repository.Sub, ids []string, all bool,
 		} else {
 			job.Errors = append(job.Errors, importErrors...)
 		}
-		if len(tokens) > 0 {
-			accounts := make([]repository.Account, 0, len(tokens))
-			for _, token := range tokens {
-				accounts = append(accounts, repository.Account{AccessToken: token})
-			}
+		if len(accounts) > 0 {
 			added, skipped, refreshed, _, _ := s.accounts.Add(ctx, accounts)
 			job.Added, job.Skipped, job.Refreshed = job.Added+added, job.Skipped+skipped, job.Refreshed+refreshed
-			tokenCount += len(tokens)
+			tokenCount += len(accounts)
 		}
 		job.Completed += len(batch)
 		job.Failed = len(job.Errors)
@@ -280,7 +276,7 @@ func (s *SourceService) runSubImport(sub repository.Sub, ids []string, all bool,
 	s.repo.SaveSub(ctx, sub)
 }
 
-func (s *SourceService) fetchSubTokens(ctx context.Context, sub repository.Sub, ids []string) ([]string, []map[string]any, error) {
+func (s *SourceService) fetchSubAccounts(ctx context.Context, sub repository.Sub, ids []string) ([]repository.Account, []map[string]any, error) {
 	headers, err := s.subHeaders(ctx, sub)
 	if err != nil {
 		return nil, nil, err
@@ -307,12 +303,16 @@ func (s *SourceService) fetchSubTokens(ctx context.Context, sub repository.Sub, 
 	if !ok {
 		return nil, nil, errors.New("invalid export payload")
 	}
-	tokens := []string{}
+	imported := []repository.Account{}
 	importErrors := []map[string]any{}
 	for _, item := range accounts {
 		credentials, _ := item["credentials"].(map[string]any)
-		if token := accessToken(credentials); token != "" {
-			tokens = append(tokens, token)
+		if token := firstCredential(credentials, "access_token", "accessToken", "token"); token != "" {
+			imported = append(imported, repository.Account{
+				AccessToken:  token,
+				RefreshToken: firstCredential(credentials, "refresh_token", "refreshToken"),
+				IDToken:      firstCredential(credentials, "id_token", "idToken"),
+			})
 			continue
 		}
 		name := stringValue(item["id"])
@@ -330,7 +330,7 @@ func (s *SourceService) fetchSubTokens(ctx context.Context, sub repository.Sub, 
 	if len(accounts) < len(ids) {
 		importErrors = append(importErrors, map[string]any{"name": strings.Join(ids, ","), "error": fmt.Sprintf("exported %d/%d accounts", len(accounts), len(ids))})
 	}
-	return tokens, importErrors, nil
+	return imported, importErrors, nil
 }
 
 func (s *SourceService) subList(ctx context.Context, sub repository.Sub, path string, params url.Values) ([]map[string]any, error) {
@@ -456,10 +456,10 @@ func mapItems(value any) ([]map[string]any, bool) {
 	return items, true
 }
 
-func accessToken(credentials map[string]any) string {
-	for _, key := range []string{"access_token", "accessToken", "token"} {
-		if token, ok := credentials[key].(string); ok && token != "" {
-			return token
+func firstCredential(credentials map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if token, ok := credentials[key].(string); ok && strings.TrimSpace(token) != "" {
+			return strings.TrimSpace(token)
 		}
 	}
 	return ""

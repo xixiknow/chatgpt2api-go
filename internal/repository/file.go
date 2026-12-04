@@ -21,6 +21,12 @@ type File struct {
 	RemoteURL   string `gorm:"type:text;not null"`
 	Width       *int
 	Height      *int
+	OwnerID     string `gorm:"size:64;not null;default:'';index"`
+	Prompt      string `gorm:"type:text;not null;default:''"`
+	IsEdit      bool   `gorm:"not null;default:false"`
+	Tags        string `gorm:"type:text;not null;default:'[]'"`
+	Model       string `gorm:"size:128;not null;default:''"`
+	Resolution  string `gorm:"size:32;not null;default:''"`
 	CreatedAt   string `gorm:"size:32;not null;index"`
 }
 
@@ -53,4 +59,21 @@ func (r *Repository) SaveFile(ctx context.Context, item File) error {
 
 func (r *Repository) DeleteFile(ctx context.Context, path string) error {
 	return r.db.WithContext(ctx).Where("path = ?", path).Delete(&File{}).Error
+}
+
+func (r *Repository) UpdateFileFields(ctx context.Context, path string, values map[string]any) error {
+	result := r.db.WithContext(ctx).Model(&File{}).Where("path = ?", path).Updates(values)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repository) UserOwnedFilePaths(ctx context.Context) ([]string, error) {
+	var paths []string
+	err := r.db.WithContext(ctx).Model(&File{}).Where("kind = ? AND owner_id <> '' AND owner_id <> 'admin'", "image").Pluck("path", &paths).Error
+	return paths, err
 }

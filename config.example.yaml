@@ -28,6 +28,8 @@ account:
   refresh_interval_minute: 5
   # 是否自动移除无效账号
   auto_remove_invalid: true
+  # 限流账号是否自动移除（默认关闭，保留等待恢复）
+  auto_remove_rate_limited: false
   # 对话结束后是否移除对应会话
   remove_conversation_after_result: false
 
@@ -63,6 +65,10 @@ proxy_runtime:
 image:
   # 图片文件本地保留天数
   retention_days: 30
+  # 自动清理时保护已发布到公共画廊的图片
+  cleanup_protect_gallery: true
+  # 自动清理时保护所有用户归属作品
+  cleanup_protect_user_images: true
   # 图片任务轮询超时（秒）
   poll_timeout_secs: 300
   # 图片任务初始轮询间隔（秒）
@@ -95,6 +101,67 @@ image:
     webdav_root_path: chatgpt2api/images
     # 图片公开访问基础 URL
     public_base_url: ""
+  # 图片超分引擎配置（用于 <base>-2k-upscale / <base>-4k-upscale 与一键超分）
+  upscale:
+    # 引擎模式：auto（HTTP -> CLI -> 内置）/ http / cli / builtin
+    engine: auto
+    # 外部 AI 超分失败时是否允许回退到内置 Lanczos3 + USM 锐化
+    fallback_builtin: true
+    # 外部 HTTP 超分服务地址（multipart/form-data: image, scale, target_width, target_height, model）
+    http_url: ""
+    # 外部 HTTP 超分服务 Bearer Key
+    http_api_key: ""
+    # 外部 HTTP 超分服务模型名称
+    http_model: ""
+    # 超分超时时间（秒）
+    timeout_secs: 120
+    # 本地 Real-ESRGAN CLI 可执行文件路径（如 realesrgan-ncnn-vulkan）
+    cli_path: ""
+    # 本地 Real-ESRGAN 模型名称
+    cli_model: realesrgan-x4plus
+    # 附加 CLI 参数（空格分隔）
+    cli_args: ""
+    # 内置引擎 USM 锐化强度（0 ~ 3）
+    builtin_sharpen: 0.65
+
+# 内容安全审核配置
+security:
+  # 敏感词黑名单（命中后直接拦截对话、生图与画廊发布）
+  sensitive_words: []
+  # 可选外部 OpenAI 兼容 AI 内容审核
+  ai_review:
+    enabled: false
+    base_url: ""
+    api_key: ""
+    model: ""
+    prompt: ""
+
+# Cloudflare R2 加密灾备配置
+backup:
+  enabled: false
+  provider: cloudflare_r2
+  account_id: ""
+  endpoint: ""
+  access_key_id: ""
+  secret_access_key: ""
+  bucket: ""
+  prefix: backups
+  # 定时备份间隔（分钟），0 表示仅手动备份
+  interval_minutes: 360
+  # 远端保留份数，超出自动轮转删除最旧备份
+  rotation_keep: 10
+  # 是否启用 AES-256-GCM 加密打包
+  encrypt: false
+  passphrase: ""
+  include:
+    config: true
+    accounts: true
+    api_keys: true
+    conversations: true
+    gallery: true
+    cdks: true
+    logs: false
+    images: false
 
 # 对话补全缓存配置
 chat_completion_cache:

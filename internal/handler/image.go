@@ -24,8 +24,18 @@ func (h *ImageHandler) RegisterPublic(router *gin.Engine) {
 	router.GET("/images/*path", h.image)
 	router.GET("/image-thumbnails/*path", h.thumbnail)
 }
+func (h *ImageHandler) RegisterUserRoutes(router *gin.RouterGroup) {
+	router.GET("/me/images", h.myImages)
+	router.POST("/images/upscale", h.upscale)
+	router.POST("/me/images/delete", h.deleteMine)
+}
+
 func (h *ImageHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.GET("/images", h.list)
+	router.GET("/images/owners", h.owners)
+	router.GET("/images/tags", h.tags)
+	router.POST("/images/tags", h.setTags)
+	router.DELETE("/images/tags/:tag", h.deleteTag)
 	router.POST("/images/delete", h.delete)
 	router.POST("/images/download", h.zip)
 	router.GET("/images/download/*path", h.download)
@@ -73,7 +83,23 @@ func (h *ImageHandler) thumbnail(c *gin.Context) {
 	c.File(path)
 }
 func (h *ImageHandler) list(c *gin.Context) {
-	items, err := h.service.List(c.Request.Context(), requestBaseURL(c), c.Query("query"), c.Query("start_date"), c.Query("end_date"))
+	var tags []string
+	if raw := strings.TrimSpace(c.Query("tags")); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if t := strings.TrimSpace(part); t != "" {
+				tags = append(tags, t)
+			}
+		}
+	}
+	filter := service.ImageFilter{
+		Query:     c.Query("query"),
+		StartDate: c.Query("start_date"),
+		EndDate:   c.Query("end_date"),
+		OwnerID:   c.Query("owner"),
+		Tag:       c.Query("tag"),
+		Tags:      tags,
+	}
+	items, err := h.service.ListFiltered(c.Request.Context(), requestBaseURL(c), filter)
 	groups := []gin.H{}
 	grouped := map[string][]map[string]any{}
 	order := []string{}
@@ -89,13 +115,103 @@ func (h *ImageHandler) list(c *gin.Context) {
 	}
 	writeResult(c, gin.H{"items": items, "groups": groups}, err)
 }
+
+func (h *ImageHandler) myImages(c *gin.Context) {
+	id := identity(c)
+	owner := id.ID
+	if id.Role == "admin" {
+		owner = "__admin__"
+	}
+	items, err := h.service.ListFiltered(c.Request.Context(), requestBaseURL(c), service.ImageFilter{OwnerID: owner})
+	writeResult(c, gin.H{"items": items}, err)
+}
+
+func (h *ImageHandler) deleteMine(c *gin.Context) {
+	var body struct {
+		Paths []string `json:"paths" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	id := identity(c)
+	allowed := make([]string, 0, len(body.Paths))
+	for _, rel := range body.Paths {
+		if id.Role == "admin" {
+			allowed = append(allowed, rel)
+			continue
+		}
+		meta, err := h.service.FileMeta(c.Request.Context(), rel)
+		if err == nil && meta.OwnerID == id.ID {
+			allowed = append(allowed, rel)
+		}
+	}
+	removed, err := h.service.DeleteMatching(c.Request.Context(), allowed, "", "", "", false)
+	writeResult(c, gin.H{"removed": removed}, err)
+}
+
+func (h *ImageHandler) owners(c *gin.Context) {
+	items, err := h.service.Owners(c.Request.Context())
+	writeResult(c, gin.H{"items": items}, err)
+}
+
+func (h *ImageHandler) tags(c *gin.Context) {
+	items, err := h.service.AllTags(c.Request.Context())
+	writeResult(c, gin.H{"items": items}, err)
+}
+
+func (h *ImageHandler) setTags(c *gin.Context) {
+	var body struct {
+		Path string   `json:"path" binding:"required"`
+		Tags []string `json:"tags"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	tags, err := h.service.SetTags(c.Request.Context(), body.Path, body.Tags)
+	writeResult(c, gin.H{"path": body.Path, "tags": tags}, err)
+}
+
+func (h *ImageHandler) deleteTag(c *gin.Context) {
+	tag := strings.TrimSpace(c.Param("tag"))
+	updated, err := h.service.DeleteTagGlobal(c.Request.Context(), tag)
+	writeResult(c, gin.H{"tag": tag, "updated": updated}, err)
+}
+
+func (h *ImageHandler) upscale(c *gin.Context) {
+	var body struct {
+		Path   string `json:"path" binding:"required"`
+		Target string `json:"target"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	if body.Target == "" {
+		body.Target = "2k"
+	}
+	item, err := h.service.UpscaleExisting(c.Request.Context(), identity(c), body.Path, body.Target, requestBaseURL(c))
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"item": item})
+}
+
 func (h *ImageHandler) delete(c *gin.Context) {
 	var body DeleteImagesRequest
 	if err := c.ShouldBindJSON(&body); err != nil {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
-	removed, err := h.service.DeleteMatching(c.Request.Context(), body.Paths, body.Query, body.StartDate, body.EndDate, body.All)
+	removed, err := h.service.DeleteMatchingFiltered(c.Request.Context(), body.Paths, service.ImageFilter{
+		Query:     body.Query,
+		StartDate: body.StartDate,
+		EndDate:   body.EndDate,
+		OwnerID:   body.Owner,
+		Tags:      body.Tags,
+	}, body.All)
 	writeResult(c, gin.H{"removed": removed}, err)
 }
 func (h *ImageHandler) zip(c *gin.Context) {
@@ -167,6 +283,8 @@ type DeleteImagesRequest struct {
 	Query     string   `json:"query"`
 	StartDate string   `json:"start_date"`
 	EndDate   string   `json:"end_date"`
+	Owner     string   `json:"owner"`
+	Tags      []string `json:"tags"`
 	All       bool     `json:"all_matching"`
 }
 type DownloadImagesRequest struct {

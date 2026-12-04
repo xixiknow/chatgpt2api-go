@@ -16,8 +16,21 @@ type TaskHandler struct{ service *service.TaskService }
 func NewTaskHandler(service *service.TaskService) *TaskHandler { return &TaskHandler{service: service} }
 func (h *TaskHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.GET("/tasks", h.list)
+	router.POST("/tasks/cancel", h.cancel)
 	router.POST("/tasks/image-generation", h.imageGeneration)
 	router.POST("/tasks/image-edit", h.imageEdit)
+}
+
+func (h *TaskHandler) cancel(c *gin.Context) {
+	var body struct {
+		IDs []int64 `json:"ids"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("请提供要取消的任务编号"))
+		return
+	}
+	canceled, err := h.service.Cancel(c.Request.Context(), identity(c), body.IDs)
+	writeResult(c, gin.H{"canceled": canceled}, err)
 }
 
 func (h *TaskHandler) list(c *gin.Context) {
@@ -53,7 +66,7 @@ func (h *TaskHandler) imageGeneration(c *gin.Context) {
 	if body.Quality == "" {
 		body.Quality = "auto"
 	}
-	item, err := h.service.SubmitImage(c.Request.Context(), identity(c), service.ImageRequest{Prompt: body.Prompt, Model: body.Model, Count: body.Count, Size: body.Size, Quality: body.Quality, ResponseFormat: "url", BaseURL: requestBaseURL(c)}, body.HistoryID, body.TurnID, "image_generation")
+	item, err := h.service.SubmitImage(c.Request.Context(), identity(c), service.ImageRequest{Prompt: body.Prompt, Model: body.Model, Count: body.Count, Size: body.Size, Quality: body.Quality, Resolution: body.Resolution, ClientTaskID: body.ClientTaskID, ResponseFormat: "url", BaseURL: requestBaseURL(c)}, body.HistoryID, body.TurnID, "image_generation")
 	writeTask(c, item, err)
 }
 func (h *TaskHandler) imageEdit(c *gin.Context) {
@@ -74,6 +87,18 @@ func writeTask(c *gin.Context, item repository.Task, err error) {
 		writeError(c, http.StatusTooManyRequests, err)
 		return
 	}
+	if errors.Is(err, service.ErrQuotaExceeded) {
+		writeError(c, http.StatusPaymentRequired, err)
+		return
+	}
+	if errors.Is(err, service.ErrContentBlocked) {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	if errors.Is(err, service.ErrTierForbidden) {
+		writeError(c, http.StatusForbidden, err)
+		return
+	}
 	writeResult(c, taskResponse(item), err)
 }
 func splitQuery(value string) []string {
@@ -91,11 +116,13 @@ func taskResponse(item repository.Task) gin.H {
 }
 
 type ImageGenerationRequest struct {
-	Prompt    string `json:"prompt" binding:"required"`
-	HistoryID *int64 `json:"history_id"`
-	TurnID    *int64 `json:"turn_id"`
-	Model     string `json:"model"`
-	Count     int    `json:"n"`
-	Size      string `json:"size"`
-	Quality   string `json:"quality"`
+	Prompt       string `json:"prompt" binding:"required"`
+	HistoryID    *int64 `json:"history_id"`
+	TurnID       *int64 `json:"turn_id"`
+	Model        string `json:"model"`
+	Count        int    `json:"n"`
+	Size         string `json:"size"`
+	Quality      string `json:"quality"`
+	Resolution   string `json:"resolution"`
+	ClientTaskID string `json:"client_task_id"`
 }

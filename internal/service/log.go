@@ -27,6 +27,26 @@ func (s *LogService) List(ctx context.Context, startDate string, endDate string,
 	return s.repo.Logs(ctx, startDate, endDate, page, pageSize)
 }
 
+func (s *LogService) ListFiltered(ctx context.Context, filter repository.LogFilter, page int, pageSize int) ([]repository.Log, int64, error) {
+	return s.repo.LogsFiltered(ctx, filter, page, pageSize)
+}
+
+func (s *LogService) AccountEvent(summary string, status string, detail map[string]any) {
+	if s == nil {
+		return
+	}
+	if detail == nil {
+		detail = map[string]any{}
+	}
+	detail["category"] = "account"
+	if status == "" {
+		status = "success"
+	}
+	detail["status"] = status
+	detail["stage"] = summary
+	_, _ = s.Create(context.Background(), summary, detail)
+}
+
 func (s *LogService) Create(ctx context.Context, summary string, detail map[string]any) (repository.Log, error) {
 	item := repository.Log{ID: uuid.NewString()[:32], Time: time.Now(), Summary: summary, Detail: detail}
 	return item, s.repo.SaveLog(ctx, item)

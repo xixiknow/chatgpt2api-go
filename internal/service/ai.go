@@ -34,8 +34,16 @@ type AIService struct {
 	logs     *LogService
 	proxy    *ProxyService
 	config   *config.Config
+	upscaler *UpscaleService
+	filter   *ContentFilter
 	cacheMu  sync.Mutex
 	cache    map[string]cachedProtocol
+}
+
+type TextOptions struct {
+	AccountType        string
+	ForceSwitchAccount bool
+	ExcludeAccount     string
 }
 type cachedProtocol struct {
 	Value     json.RawMessage
@@ -48,11 +56,16 @@ type ImageRequest struct {
 	Count          int
 	Size           string
 	Quality        string
+	Resolution     string
+	ClientTaskID   string
+	OwnerID        string
+	IsEdit         bool
 	ResponseFormat string
 	BaseURL        string
 	Stream         bool
 	HistoryID      *int64
 	TurnID         *int64
+	OnProgress     func(string)
 	Images         [][]byte
 	ImageNames     []string
 	ImageMIMEs     []string
@@ -63,7 +76,11 @@ type ImageRequest struct {
 type ImageResult struct {
 	B64           string
 	URL           string
+	Rel           string
 	RevisedPrompt string
+	Width         int
+	Height        int
+	Engine        string
 }
 type ImageError struct {
 	Err            error
@@ -78,14 +95,45 @@ type ImageError struct {
 func (e *ImageError) Error() string { return e.Err.Error() }
 
 func NewAIService(accounts *AccountService, catalog *CatalogService, images *ImageService, logs *LogService, proxy *ProxyService, config *config.Config) *AIService {
-	return &AIService{accounts: accounts, catalog: catalog, images: images, logs: logs, proxy: proxy, config: config, cache: map[string]cachedProtocol{}}
+	return &AIService{accounts: accounts, catalog: catalog, images: images, logs: logs, proxy: proxy, config: config, upscaler: NewUpscaleService(config, proxy), filter: NewContentFilter(config, proxy), cache: map[string]cachedProtocol{}}
+}
+
+func (s *AIService) SetUpscaler(u *UpscaleService)    { s.upscaler = u }
+func (s *AIService) SetContentFilter(f *ContentFilter) { s.filter = f }
+func (s *AIService) Filter() *ContentFilter           { return s.filter }
+
+func (s *AIService) ValidateImageAccess(identity Identity, model string) error {
+	spec, ok := ParseImageModelSpec(s.config.ImageModelName, model, "")
+	if !ok {
+		return nil
+	}
+	if identity.Role == "admin" {
+		return nil
+	}
+	if spec.RequirePremium && identity.Tier == "free" {
+		return fmt.Errorf("%w（%s 需要高级用户等级）", ErrTierForbidden, model)
+	}
+	if spec.RequireCodex && len(identity.Routes) > 0 && !slices.Contains(identity.Routes, "codex") {
+		return fmt.Errorf("%w（%s 需要 Codex 线路权限）", ErrTierForbidden, model)
+	}
+	return nil
 }
 
 func (s *AIService) Text(ctx context.Context, modelName string, messages []map[string]any, effort string, search bool, delta func(string) error, callLog *CallLog) (string, error) {
+	return s.TextWithOptions(ctx, modelName, messages, effort, search, TextOptions{}, delta, callLog)
+}
+
+func (s *AIService) TextWithOptions(ctx context.Context, modelName string, messages []map[string]any, effort string, search bool, opts TextOptions, delta func(string) error, callLog *CallLog) (string, error) {
 	if modelName == "" {
 		modelName = s.config.DefaultModel
 	}
 	callLog.Update(map[string]any{"model": modelName})
+	if s.filter != nil {
+		if err := s.filter.Check(ctx, extractMessagesText(messages)); err != nil {
+			callLog.Save("内容审核拦截", "failed", map[string]any{"error": err.Error()})
+			return "", err
+		}
+	}
 	backendModel := modelName
 	if search {
 		backendModel = s.config.DefaultModel
@@ -106,7 +154,17 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 		}
 		accountTypes = allowed
 	}
+	if reqType := strings.ToLower(strings.TrimSpace(opts.AccountType)); reqType != "" && reqType != "auto" {
+		if accountTypes == nil || accountTypes[reqType] {
+			accountTypes = map[string]bool{reqType: true}
+		} else {
+			return "", fmt.Errorf("当前密钥或模型不支持 %s 等级账号", reqType)
+		}
+	}
 	attempted, conversationID, email := map[string]bool{}, "", ""
+	if opts.ForceSwitchAccount && opts.ExcludeAccount != "" {
+		attempted[opts.ExcludeAccount] = true
+	}
 	for {
 		token, tokenErr := s.accounts.TextTokenForModel(ctx, attempted, accountTypes, backendModel)
 		if tokenErr != nil {
@@ -261,21 +319,73 @@ func (s *AIService) StoreProtocol(key string, stream bool, value any) {
 }
 
 // generateImage 选一个账号生成一张图；retryable 表示换号重试可能成功（内容违规和没有可用额度不会重试）。
-func (s *AIService) generateImage(ctx context.Context, request ImageRequest, callLog *CallLog, index int) (ImageResult, bool, error) {
-	token, err := s.accounts.ImageToken(ctx, callLog.identity.Routes, callLog.identity.Plans)
+// 原生 2K/4K（spec.Mode == "native"）严格走 Codex 高分辨率通道，失败绝不静默降级为 1K 或超分。
+// 超分 2K/4K（spec.Mode == "upscale"）先正常出图，再经由可插拔超分引擎升至目标 2K/4K 像素。
+func (s *AIService) generateImage(ctx context.Context, request ImageRequest, spec ImageModelSpec, callLog *CallLog, index int) (ImageResult, bool, error) {
+	routes := callLog.identity.Routes
+	plans := callLog.identity.Plans
+	if callLog.identity.Role == "admin" && len(routes) <= 1 {
+		routes = []string{"web", "codex"}
+	}
+	if spec.RequireCodex {
+		if callLog.identity.Role != "admin" && !slices.Contains(callLog.identity.Routes, "codex") {
+			return ImageResult{}, false, &ImageError{Err: fmt.Errorf("%w（%s 需要 Codex 线路权限）", ErrTierForbidden, spec.ModelID), Status: http.StatusForbidden, Type: "invalid_request_error", Code: "tier_forbidden"}
+		}
+		routes = []string{"codex"}
+		if spec.PinnedPlan != "" {
+			if len(plans) > 0 && !slices.Contains(plans, spec.PinnedPlan) {
+				return ImageResult{}, false, &ImageError{Err: fmt.Errorf("%w（无权使用 %s 等级号池）", ErrTierForbidden, spec.PinnedPlan), Status: http.StatusForbidden, Type: "invalid_request_error", Code: "tier_forbidden"}
+			}
+			plans = []string{spec.PinnedPlan}
+		}
+	} else if spec.PinnedPlan != "" {
+		plans = []string{spec.PinnedPlan}
+	}
+
+	if request.OnProgress != nil {
+		request.OnProgress("selecting_account")
+	}
+	var token string
+	var err error
+	if spec.RequireCodex && spec.Mode == "native" && spec.PinnedPlan == "" && len(plans) == 0 {
+		// 先按 Pro -> Plus -> Team 优先级尝试付费 Codex 账号，再兜底全部 Codex 账号
+		for _, preferred := range [][]string{{"pro"}, {"plus"}, {"team"}, nil} {
+			token, err = s.accounts.ImageToken(ctx, []string{"codex"}, preferred)
+			if err == nil {
+				break
+			}
+		}
+	} else {
+		token, err = s.accounts.ImageToken(ctx, routes, plans)
+	}
 	if err != nil {
+		if spec.Mode == "native" {
+			return ImageResult{}, false, &ImageError{
+				Err:    fmt.Errorf("原生 %s 生图失败（无可用 Codex 高分账号，不降级）: %v", strings.ToUpper(spec.Resolution), err),
+				Status: http.StatusTooManyRequests, Type: "insufficient_quota", Code: "high_resolution_generation_failed",
+			}
+		}
 		return ImageResult{}, false, newImageError(err)
 	}
 	success := false
 	defer func() { s.accounts.ReleaseImageToken(context.Background(), token, success) }()
 	account, _ := s.accounts.Account(ctx, token)
-	codex := account.IsCodex && slices.Contains(callLog.identity.Routes, "codex")
+	codex := spec.RequireCodex || (account.IsCodex && slices.Contains(routes, "codex"))
+	if spec.Mode == "native" && !account.IsCodex {
+		return ImageResult{}, false, &ImageError{
+			Err:    fmt.Errorf("原生 %s 仅支持 Codex 账号，拒绝降级为 1K", strings.ToUpper(spec.Resolution)),
+			Status: http.StatusBadGateway, Type: "server_error", Code: "high_resolution_generation_failed",
+		}
+	}
 	email := ""
 	if account.Email != nil {
 		email = *account.Email
 	}
 	callLog.Update(map[string]any{"account_email": email})
-	callLog.Add("已选择上游账号", map[string]any{"account_email": email, "position": index})
+	callLog.Add("已选择上游账号", map[string]any{"account_email": email, "position": index, "mode": spec.Mode, "resolution": spec.Resolution, "codex": codex})
+	if request.OnProgress != nil {
+		request.OnProgress("generating")
+	}
 	var data []byte
 	conversationID := ""
 	if codex {
@@ -283,8 +393,14 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 		for _, image := range request.Images {
 			encoded = append(encoded, base64.StdEncoding.EncodeToString(image))
 		}
-		callLog.Add("请求 Codex 图片生成", map[string]any{"position": index})
-		data, err = chatgpt.NewCodexAPI(token, chatgpt.CodexBaseURL, account.Proxy, s.proxy).WithAccountID(account.AccountID).StartImageGen(ctx, request.Prompt, s.config.Image.CodexModel, s.config.Image.CodexImageModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
+		targetSize := defaultString(request.Size, "2048x2048")
+		if spec.Mode == "native" {
+			targetSize = CodexSizeForRequest(spec, request.Size)
+		} else if spec.Mode == "upscale" {
+			targetSize = CodexSizeForRequest(ImageModelSpec{Resolution: "1k"}, request.Size)
+		}
+		callLog.Add("请求 Codex 图片生成", map[string]any{"position": index, "size": targetSize, "resolution": spec.Resolution})
+		data, err = chatgpt.NewCodexAPI(token, chatgpt.CodexBaseURL, account.Proxy, s.proxy).WithAccountID(account.AccountID).StartImageGen(ctx, request.Prompt, s.config.Image.CodexModel, s.config.Image.CodexImageModel, encoded, targetSize, defaultString(request.Quality, "auto"))
 		if err == nil {
 			callLog.Add("Codex 图片生成完成", map[string]any{"position": index})
 		}
@@ -314,28 +430,92 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 		if err == nil {
 			callLog.Update(map[string]any{"conversation_id": conversationID})
 			callLog.Add("上游对话已结束", map[string]any{"conversation_id": conversationID, "position": index})
+			if request.OnProgress != nil {
+				request.OnProgress("polling")
+			}
 			callLog.Add("开始轮询上游图片", map[string]any{"conversation_id": conversationID, "position": index})
 			var ids []string
 			ids, err = client.PollImages(ctx, conversationID)
 			if err == nil {
+				if request.OnProgress != nil {
+					request.OnProgress("downloading")
+				}
 				callLog.Add("获取到上游图片", map[string]any{"conversation_id": conversationID, "image_ids": ids, "position": index})
 				data, err = client.Download(ctx, conversationID, ids[0])
 			}
 		}
 	}
 	if err != nil {
+		if resetAt, ok := chatgpt.RateLimitResetAt(err); ok {
+			s.accounts.RecordRateLimit(ctx, token, resetAt, err.Error())
+		}
 		imageErr := newImageError(err)
+		if spec.Mode == "native" && imageErr.Code != "content_policy_violation" {
+			imageErr.Code = "high_resolution_generation_failed"
+			imageErr.Err = fmt.Errorf("原生 %s 生成失败（严格不降级）: %v", strings.ToUpper(spec.Resolution), imageErr.Err)
+		}
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
 		return ImageResult{}, imageRetryable(imageErr), imageErr
 	}
-	stored, err := s.images.Save(ctx, data, request.BaseURL)
+
+	engineUsed := ""
+	tags := []string{}
+	resolutionTag := spec.Resolution
+	if spec.Mode == "native" {
+		resolutionTag = spec.Resolution + "-native"
+	} else if spec.Mode == "upscale" {
+		resolutionTag = spec.Resolution + "-upscale"
+		if s.upscaler == nil {
+			return ImageResult{}, false, &ImageError{Err: errors.New("超分引擎未初始化"), Status: 500, Type: "server_error", Code: "upscale_error"}
+		}
+		if request.OnProgress != nil {
+			request.OnProgress("upscaling")
+		}
+		callLog.Add("开始图片超分", map[string]any{"position": index, "target": spec.Resolution})
+		upRes, upErr := s.upscaler.Upscale(ctx, data, spec.Resolution, request.Size)
+		if upErr != nil {
+			imageErr := &ImageError{Err: fmt.Errorf("图片超分失败: %w", upErr), Status: http.StatusBadGateway, Type: "server_error", Code: "upscale_failed", ConversationID: conversationID, AccountEmail: email}
+			return ImageResult{}, false, imageErr
+		}
+		data = upRes.Data
+		engineUsed = upRes.EngineUsed
+		tags = append(tags, "超分"+strings.ToUpper(spec.Resolution))
+		callLog.Add("图片超分完成", map[string]any{
+			"position": index, "engine": upRes.EngineUsed, "duration_ms": upRes.DurationMS,
+			"input": fmt.Sprintf("%dx%d", upRes.InputWidth, upRes.InputHeight),
+			"output": fmt.Sprintf("%dx%d", upRes.OutputWidth, upRes.OutputHeight),
+		})
+	}
+
+	if request.OnProgress != nil {
+		request.OnProgress("saving")
+	}
+	ownerID := request.OwnerID
+	if ownerID == "" && callLog != nil {
+		ownerID = callLog.identity.ID
+	}
+	stored, err := s.images.SaveWithMeta(ctx, data, request.BaseURL, ImageSaveMeta{
+		OwnerID:    ownerID,
+		Prompt:     request.Prompt,
+		IsEdit:     request.IsEdit || len(request.Images) > 0,
+		Model:      spec.ModelID,
+		Resolution: resolutionTag,
+		Tags:       tags,
+	})
 	if err != nil {
 		imageErr := newImageError(err)
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
 		return ImageResult{}, true, imageErr
 	}
-	result := ImageResult{B64: base64.StdEncoding.EncodeToString(data), URL: stored.URL, RevisedPrompt: request.Prompt}
-	callLog.Add("图片已保存", map[string]any{"position": index, "url": stored.URL})
+	w, h := 0, 0
+	if stored.Width != nil {
+		w = *stored.Width
+	}
+	if stored.Height != nil {
+		h = *stored.Height
+	}
+	result := ImageResult{B64: base64.StdEncoding.EncodeToString(data), URL: stored.URL, Rel: stored.Rel, RevisedPrompt: request.Prompt, Width: w, Height: h, Engine: engineUsed}
+	callLog.Add("图片已保存", map[string]any{"position": index, "url": stored.URL, "width": w, "height": h, "resolution": resolutionTag})
 	success = true
 	return result, false, nil
 }
@@ -344,10 +524,25 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 	if request.Model == "" || request.Model == "auto" {
 		request.Model = s.config.ImageModelName
 	}
-	if !s.IsImageModel(request.Model) {
-		err := newImageError(fmt.Errorf("unsupported image model, supported models: %s", s.config.ImageModelName))
+	spec, ok := ParseImageModelSpec(s.config.ImageModelName, request.Model, request.Resolution)
+	if !ok {
+		err := newImageError(fmt.Errorf("unsupported image model, supported models: %s", s.supportedImageModelList()))
 		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
 		return nil, err
+	}
+	if callLog != nil {
+		if err := s.ValidateImageAccess(callLog.identity, spec.ModelID); err != nil {
+			imageErr := &ImageError{Err: err, Status: http.StatusForbidden, Type: "invalid_request_error", Code: "tier_forbidden"}
+			callLog.Save("权限校验失败", "failed", map[string]any{"error": err.Error()})
+			return nil, imageErr
+		}
+	}
+	if s.filter != nil {
+		if err := s.filter.Check(ctx, request.Prompt); err != nil {
+			imageErr := &ImageError{Err: err, Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "content_policy_violation"}
+			callLog.Save("内容审核拦截", "failed", map[string]any{"error": err.Error()})
+			return nil, imageErr
+		}
 	}
 	if request.Count < 1 || request.Count > 4 {
 		err := errors.New("n must be between 1 and 4")
@@ -366,7 +561,7 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		go func(index int) {
 			defer wait.Done()
 			for attempt := 0; ; attempt++ {
-				result, retryable, err := s.generateImage(ctx, request, callLog, index)
+				result, retryable, err := s.generateImage(ctx, request, spec, callLog, index)
 				if err == nil {
 					results[index] = result
 					return
@@ -394,11 +589,45 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 	for _, result := range results {
 		urls = append(urls, result.URL)
 	}
-	callLog.Save("调用完成", "success", map[string]any{"urls": urls})
+	callLog.Save("调用完成", "success", map[string]any{"urls": urls, "resolution": spec.Resolution, "mode": spec.Mode})
 	return results, nil
 }
 
-func (s *AIService) IsImageModel(model string) bool { return model == s.config.ImageModelName }
+func (s *AIService) IsImageModel(model string) bool {
+	_, ok := ParseImageModelSpec(s.config.ImageModelName, model, "")
+	return ok
+}
+
+func (s *AIService) supportedImageModelList() string {
+	specs := ImageModelIDs(s.config.ImageModelName)
+	names := make([]string, 0, len(specs))
+	for _, sp := range specs {
+		names = append(names, sp.ModelID)
+	}
+	return strings.Join(names, ", ")
+}
+
+func extractMessagesText(messages []map[string]any) string {
+	var parts []string
+	for _, msg := range messages {
+		if msg["role"] == "system" {
+			continue
+		}
+		switch content := msg["content"].(type) {
+		case string:
+			parts = append(parts, content)
+		case []any:
+			for _, p := range content {
+				if m, ok := p.(map[string]any); ok {
+					if t, ok := m["text"].(string); ok {
+						parts = append(parts, t)
+					}
+				}
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
+}
 
 func newImageError(err error) *ImageError {
 	var imageErr *ImageError
@@ -420,9 +649,9 @@ func newImageError(err error) *ImageError {
 	return &ImageError{Err: err, Status: 502, Type: "server_error", Code: "upstream_error"}
 }
 
-// imageRetryable 判断换账号重试是否有意义：内容违规和上游准备参数被拒绝都与账号无关。
+// imageRetryable 判断换账号重试是否有意义：内容违规、权限不足、超分失败和上游准备参数被拒绝都与账号无关。
 func imageRetryable(err *ImageError) bool {
-	return err.Code != "content_policy_violation" && err.Code != "upstream_prepare_rejected"
+	return err.Code != "content_policy_violation" && err.Code != "upstream_prepare_rejected" && err.Code != "tier_forbidden" && err.Code != "upscale_failed"
 }
 
 func imageValue(values []string, index int, fallback string) string {

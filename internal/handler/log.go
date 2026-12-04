@@ -18,7 +18,20 @@ func (h *LogHandler) RegisterRoutes(router *gin.RouterGroup) {
 func (h *LogHandler) list(c *gin.Context) {
 	page, size := intQuery(c.Query("page"), 1), intQuery(c.Query("page_size"), 20)
 	page, size = max(page, 1), min(max(size, 1), 100)
-	items, total, err := h.service.List(c.Request.Context(), c.Query("start_date"), c.Query("end_date"), page, size)
+	category := c.Query("type")
+	if category == "" {
+		category = c.Query("category")
+	}
+	filter := repository.LogFilter{
+		Category:  category,
+		Status:    c.Query("status"),
+		Model:     c.Query("model"),
+		KeyName:   c.Query("key_name"),
+		Query:     c.Query("query"),
+		StartDate: c.Query("start_date"),
+		EndDate:   c.Query("end_date"),
+	}
+	items, total, err := h.service.ListFiltered(c.Request.Context(), filter, page, size)
 	result := make([]LogResponse, 0, len(items))
 	for _, item := range items {
 		result = append(result, toLogResponse(item))

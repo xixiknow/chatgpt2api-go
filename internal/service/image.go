@@ -6,7 +6,9 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"image"
 	"image/png"
@@ -26,10 +28,13 @@ import (
 )
 
 type ImageService struct {
-	repo   *repository.Repository
-	config *config.Config
-	root   string
-	mu     sync.Mutex
+	repo            *repository.Repository
+	config          *config.Config
+	upscaler        *UpscaleService
+	onDeleteHook    func(ctx context.Context, rel string)
+	galleryPathList func(ctx context.Context) ([]string, error)
+	root            string
+	mu              sync.Mutex
 }
 
 type StoredImage struct {
@@ -37,13 +42,43 @@ type StoredImage struct {
 	URL     string
 	Storage string
 	Size    int64
+	Width   *int
+	Height  *int
+}
+
+type ImageSaveMeta struct {
+	OwnerID    string
+	Prompt     string
+	IsEdit     bool
+	Model      string
+	Resolution string
+	Tags       []string
+}
+
+type ImageFilter struct {
+	Query     string
+	StartDate string
+	EndDate   string
+	OwnerID   string
+	Tag       string
+	Tags      []string
 }
 
 func NewImageService(repo *repository.Repository, config *config.Config) *ImageService {
 	return &ImageService{repo: repo, config: config, root: filepath.Join("data", "images")}
 }
 
+func (s *ImageService) SetUpscaler(u *UpscaleService) { s.upscaler = u }
+func (s *ImageService) SetGalleryHooks(onDelete func(context.Context, string), listPaths func(context.Context) ([]string, error)) {
+	s.onDeleteHook = onDelete
+	s.galleryPathList = listPaths
+}
+
 func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (StoredImage, error) {
+	return s.SaveWithMeta(ctx, data, baseURL, ImageSaveMeta{})
+}
+
+func (s *ImageService) SaveWithMeta(ctx context.Context, data []byte, baseURL string, meta ImageSaveMeta) (StoredImage, error) {
 	digest := md5.Sum(data)
 	now := time.Now()
 	rel := filepath.ToSlash(filepath.Join(now.Format("2006"), now.Format("01"), now.Format("02"), strconvTime(now)+"_"+hex.EncodeToString(digest[:])+".png"))
@@ -80,7 +115,15 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (S
 	if local && webdav {
 		storage = "both"
 	}
-	item := repository.File{Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"), Size: int64(len(data)), ContentType: "image/png", Storage: storage, Local: local, WebDAV: webdav, RemoteURL: remote, Width: width, Height: height, CreatedAt: now.Format("2006-01-02 15:04:05")}
+	tagsJSON := encodeTags(meta.Tags)
+	item := repository.File{
+		Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"),
+		Size: int64(len(data)), ContentType: "image/png", Storage: storage, Local: local, WebDAV: webdav,
+		RemoteURL: remote, Width: width, Height: height,
+		OwnerID: meta.OwnerID, Prompt: meta.Prompt, IsEdit: meta.IsEdit, Tags: tagsJSON,
+		Model: meta.Model, Resolution: meta.Resolution,
+		CreatedAt: now.Format("2006-01-02 15:04:05"),
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.repo.SaveFile(ctx, item); err != nil {
@@ -90,7 +133,7 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (S
 	if public == "" {
 		public = baseURL + "/images"
 	}
-	return StoredImage{Rel: rel, URL: strings.TrimSuffix(public, "/") + "/" + rel, Storage: storage, Size: int64(len(data))}, nil
+	return StoredImage{Rel: rel, URL: strings.TrimSuffix(public, "/") + "/" + rel, Storage: storage, Size: int64(len(data)), Width: width, Height: height}, nil
 }
 
 func (s *ImageService) Bytes(ctx context.Context, rel string) ([]byte, error) {
@@ -154,6 +197,10 @@ func (s *ImageService) LocalPath(rel string) (string, error) {
 }
 
 func (s *ImageService) List(ctx context.Context, baseURL string, query string, startDate string, endDate string) ([]map[string]any, error) {
+	return s.ListFiltered(ctx, baseURL, ImageFilter{Query: query, StartDate: startDate, EndDate: endDate})
+}
+
+func (s *ImageService) ListFiltered(ctx context.Context, baseURL string, filter ImageFilter) ([]map[string]any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	items, err := s.repo.Files(ctx, "image")
@@ -207,23 +254,235 @@ func (s *ImageService) List(ctx context.Context, baseURL string, query string, s
 		items = append(items, item)
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt > items[j].CreatedAt })
+
+	ownerNames := map[string]string{"admin": "管理员"}
+	if keys, err := s.repo.APIKeys(ctx, "user"); err == nil {
+		for _, k := range keys {
+			ownerNames[k.ID] = k.Name
+		}
+	}
+
+	requiredTags := []string{}
+	if filter.Tag != "" {
+		requiredTags = append(requiredTags, filter.Tag)
+	}
+	for _, t := range filter.Tags {
+		if trimmed := strings.TrimSpace(t); trimmed != "" {
+			requiredTags = append(requiredTags, trimmed)
+		}
+	}
+
 	result := []map[string]any{}
 	apiBase := s.config.BaseURL
 	if apiBase == "" {
 		apiBase = baseURL
 	}
 	public := s.config.Image.Storage.PublicBaseURL
+	qLower := strings.ToLower(strings.TrimSpace(filter.Query))
 	for _, item := range items {
-		if query != "" && !strings.Contains(item.Name, query) || startDate != "" && item.Date < startDate || endDate != "" && item.Date > endDate {
+		if qLower != "" {
+			if !strings.Contains(strings.ToLower(item.Name), qLower) && !strings.Contains(strings.ToLower(item.Prompt), qLower) {
+				continue
+			}
+		}
+		if filter.StartDate != "" && item.Date < filter.StartDate || filter.EndDate != "" && item.Date > filter.EndDate {
+			continue
+		}
+		if filter.OwnerID != "" {
+			switch filter.OwnerID {
+			case "__admin__":
+				if item.OwnerID != "admin" {
+					continue
+				}
+			case "__unowned__":
+				if item.OwnerID != "" {
+					continue
+				}
+			default:
+				if item.OwnerID != filter.OwnerID {
+					continue
+				}
+			}
+		}
+		tags := decodeTags(item.Tags)
+		if len(requiredTags) > 0 && !containsAllTags(tags, requiredTags) {
 			continue
 		}
 		imageURL := strings.TrimSuffix(apiBase, "/") + "/images/" + item.Path
 		if public != "" {
 			imageURL = strings.TrimSuffix(public, "/") + "/" + item.Path
 		}
-		result = append(result, map[string]any{"rel": item.Path, "path": item.Path, "kind": item.Kind, "name": item.Name, "date": item.Date, "size": item.Size, "content_type": item.ContentType, "storage": item.Storage, "local": item.Local, "webdav": item.WebDAV, "remote_url": item.RemoteURL, "width": item.Width, "height": item.Height, "created_at": item.CreatedAt, "url": imageURL, "thumbnail_url": strings.TrimSuffix(apiBase, "/") + "/image-thumbnails/" + item.Path})
+		ownerName := ""
+		if item.OwnerID != "" {
+			if name, ok := ownerNames[item.OwnerID]; ok {
+				ownerName = name
+			} else {
+				ownerName = "已删用户 (" + item.OwnerID[:min(6, len(item.OwnerID))] + ")"
+			}
+		}
+		result = append(result, map[string]any{
+			"rel": item.Path, "path": item.Path, "kind": item.Kind, "name": item.Name,
+			"date": item.Date, "size": item.Size, "content_type": item.ContentType,
+			"storage": item.Storage, "local": item.Local, "webdav": item.WebDAV,
+			"remote_url": item.RemoteURL, "width": item.Width, "height": item.Height,
+			"owner_id": item.OwnerID, "owner_name": ownerName, "is_admin_owner": item.OwnerID == "admin",
+			"prompt": item.Prompt, "is_edit": item.IsEdit, "tags": tags,
+			"model": item.Model, "resolution": item.Resolution,
+			"created_at": item.CreatedAt, "url": imageURL,
+			"thumbnail_url": strings.TrimSuffix(apiBase, "/") + "/image-thumbnails/" + item.Path,
+		})
 	}
 	return result, nil
+}
+
+func (s *ImageService) FileMeta(ctx context.Context, rel string) (repository.File, error) {
+	return s.repo.File(ctx, rel)
+}
+
+func (s *ImageService) Owners(ctx context.Context) ([]map[string]any, error) {
+	files, err := s.repo.Files(ctx, "image")
+	if err != nil {
+		return nil, err
+	}
+	counts := map[string]int{}
+	adminCount, unownedCount := 0, 0
+	for _, f := range files {
+		switch f.OwnerID {
+		case "":
+			unownedCount++
+		case "admin":
+			adminCount++
+		default:
+			counts[f.OwnerID]++
+		}
+	}
+	keys, _ := s.repo.APIKeys(ctx, "user")
+	seen := map[string]bool{}
+	items := []map[string]any{
+		{"id": "__admin__", "name": "管理员", "count": adminCount, "deleted": false},
+		{"id": "__unowned__", "name": "未归属", "count": unownedCount, "deleted": false},
+	}
+	for _, k := range keys {
+		seen[k.ID] = true
+		items = append(items, map[string]any{"id": k.ID, "name": k.Name, "count": counts[k.ID], "deleted": false})
+	}
+	for id, count := range counts {
+		if !seen[id] {
+			items = append(items, map[string]any{"id": id, "name": "已删用户 (" + id[:min(6, len(id))] + ")", "count": count, "deleted": true})
+		}
+	}
+	return items, nil
+}
+
+func (s *ImageService) AllTags(ctx context.Context) ([]string, error) {
+	files, err := s.repo.Files(ctx, "image")
+	if err != nil {
+		return nil, err
+	}
+	set := map[string]bool{}
+	for _, f := range files {
+		for _, t := range decodeTags(f.Tags) {
+			set[t] = true
+		}
+	}
+	out := make([]string, 0, len(set))
+	for t := range set {
+		out = append(out, t)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func (s *ImageService) SetTags(ctx context.Context, rel string, tags []string) ([]string, error) {
+	clean := normalizeTags(tags)
+	if err := s.repo.UpdateFileFields(ctx, rel, map[string]any{"tags": encodeTags(clean)}); err != nil {
+		return nil, err
+	}
+	return clean, nil
+}
+
+func (s *ImageService) DeleteTagGlobal(ctx context.Context, tag string) (int, error) {
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		return 0, nil
+	}
+	files, err := s.repo.Files(ctx, "image")
+	if err != nil {
+		return 0, err
+	}
+	updated := 0
+	for _, f := range files {
+		tags := decodeTags(f.Tags)
+		next := make([]string, 0, len(tags))
+		changed := false
+		for _, t := range tags {
+			if t == tag {
+				changed = true
+				continue
+			}
+			next = append(next, t)
+		}
+		if changed {
+			if err := s.repo.UpdateFileFields(ctx, f.Path, map[string]any{"tags": encodeTags(next)}); err == nil {
+				updated++
+			}
+		}
+	}
+	return updated, nil
+}
+
+// UpscaleExisting reads an existing stored image, runs the configured Super-Resolution engine,
+// and saves the result as a new image preserving owner/prompt metadata.
+func (s *ImageService) UpscaleExisting(ctx context.Context, identity Identity, rel string, target string, baseURL string) (map[string]any, error) {
+	if s.upscaler == nil {
+		return nil, errors.New("超分服务未初始化")
+	}
+	meta, err := s.repo.File(ctx, rel)
+	if err != nil && !errors.Is(err, repository.ErrNotFound) {
+		return nil, err
+	}
+	if identity.Role != "admin" && meta.OwnerID != identity.ID {
+		return nil, errors.New("无权操作该图片")
+	}
+	data, err := s.Bytes(ctx, rel)
+	if err != nil {
+		return nil, err
+	}
+	res, err := s.upscaler.Upscale(ctx, data, target, "")
+	if err != nil {
+		return nil, err
+	}
+	tags := append([]string{}, decodeTags(meta.Tags)...)
+	tags = append(tags, "超分"+strings.ToUpper(target))
+	apiBase := s.config.BaseURL
+	if apiBase == "" {
+		apiBase = baseURL
+	}
+	stored, err := s.SaveWithMeta(ctx, res.Data, apiBase, ImageSaveMeta{
+		OwnerID:    identity.ID,
+		Prompt:     meta.Prompt,
+		IsEdit:     meta.IsEdit,
+		Model:      meta.Model,
+		Resolution: strings.ToLower(target) + "-upscale",
+		Tags:       normalizeTags(tags),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"rel":           stored.Rel,
+		"path":          stored.Rel,
+		"url":           stored.URL,
+		"thumbnail_url": strings.TrimSuffix(apiBase, "/") + "/image-thumbnails/" + stored.Rel,
+		"width":         res.OutputWidth,
+		"height":        res.OutputHeight,
+		"input_width":   res.InputWidth,
+		"input_height":  res.InputHeight,
+		"size":          stored.Size,
+		"engine":        res.EngineUsed,
+		"duration_ms":   res.DurationMS,
+		"resolution":    strings.ToLower(target) + "-upscale",
+	}, nil
 }
 
 func (s *ImageService) Delete(ctx context.Context, rel string) (bool, error) {
@@ -251,12 +510,19 @@ func (s *ImageService) Delete(ctx context.Context, rel string) (bool, error) {
 	if thumbnail, err := s.thumbnailPath(rel); err == nil {
 		os.Remove(thumbnail)
 	}
+	if s.onDeleteHook != nil {
+		s.onDeleteHook(ctx, rel)
+	}
 	return removed, nil
 }
 
 func (s *ImageService) DeleteMatching(ctx context.Context, paths []string, query string, startDate string, endDate string, all bool) (int, error) {
+	return s.DeleteMatchingFiltered(ctx, paths, ImageFilter{Query: query, StartDate: startDate, EndDate: endDate}, all)
+}
+
+func (s *ImageService) DeleteMatchingFiltered(ctx context.Context, paths []string, filter ImageFilter, all bool) (int, error) {
 	if all {
-		items, err := s.List(ctx, "", query, startDate, endDate)
+		items, err := s.ListFiltered(ctx, "", filter)
 		if err != nil {
 			return 0, err
 		}
@@ -423,19 +689,46 @@ func (s *ImageService) Compress() (map[string]int64, error) {
 	return map[string]int64{"compressed": count, "saved_bytes": saved, "saved_mb": saved / 1024 / 1024}, nil
 }
 
+func (s *ImageService) protectedPaths(ctx context.Context) (map[string]bool, error) {
+	protected := map[string]bool{}
+	if s.config.Image.CleanupProtectGallery && s.galleryPathList != nil {
+		paths, err := s.galleryPathList(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("加载画廊保护名单失败，已中止清理: %w", err)
+		}
+		for _, p := range paths {
+			protected[filepath.ToSlash(p)] = true
+		}
+	}
+	if s.config.Image.CleanupProtectUserImages {
+		paths, err := s.repo.UserOwnedFilePaths(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("加载用户作品保护名单失败，已中止清理: %w", err)
+		}
+		for _, p := range paths {
+			protected[filepath.ToSlash(p)] = true
+		}
+	}
+	return protected, nil
+}
+
 func (s *ImageService) Cleanup(ctx context.Context, targetMB int64, dryRun bool) (map[string]any, error) {
 	stats, err := s.Stats()
 	if err != nil {
 		return nil, err
 	}
 	free := int64(stats["disk_free_mb"].(uint64))
+	protected, err := s.protectedPaths(ctx)
+	if err != nil {
+		return nil, err
+	}
 	items, err := s.localImages()
 	if err != nil {
 		return nil, err
 	}
 	pngs := items[:0]
 	for _, item := range items {
-		if filepath.Ext(item.path) == ".png" {
+		if filepath.Ext(item.path) == ".png" && !protected[item.rel] {
 			pngs = append(pngs, item)
 		}
 	}
@@ -460,18 +753,26 @@ func (s *ImageService) Cleanup(ctx context.Context, targetMB int64, dryRun bool)
 	if !dryRun {
 		s.cleanupEmptyDirs()
 	}
-	return map[string]any{"removed": removed, "freed_mb": freed / 1024 / 1024, "target_free_mb": targetMB, "current_free_mb": free + freed/1024/1024, "done": free+freed/1024/1024 >= targetMB, "dry_run": dryRun}, nil
+	return map[string]any{"removed": removed, "freed_mb": freed / 1024 / 1024, "protected": len(protected), "target_free_mb": targetMB, "current_free_mb": free + freed/1024/1024, "done": free+freed/1024/1024 >= targetMB, "dry_run": dryRun}, nil
 }
 func (s *ImageService) CleanupExpired(ctx context.Context) error {
 	if err := os.MkdirAll(s.root, 0755); err != nil {
 		return err
 	}
+	protected, err := s.protectedPaths(ctx)
+	if err != nil {
+		return err
+	}
 	cutoffTime := time.Now().Add(-time.Duration(s.config.Image.RetentionDays) * 24 * time.Hour)
-	err := filepath.Walk(s.root, func(path string, info os.FileInfo, err error) error {
+	err = filepath.Walk(s.root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
-		if err == nil && !info.IsDir() && info.ModTime().Before(cutoffTime) {
+		if !info.IsDir() && info.ModTime().Before(cutoffTime) {
+			rel, _ := filepath.Rel(s.root, path)
+			if protected[filepath.ToSlash(rel)] {
+				return nil
+			}
 			return os.Remove(path)
 		}
 		return nil
@@ -596,4 +897,51 @@ func ContentType(path string) string {
 		return "application/octet-stream"
 	}
 	return value
+}
+
+func normalizeTags(tags []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(tags))
+	for _, t := range tags {
+		trimmed := strings.TrimSpace(t)
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func encodeTags(tags []string) string {
+	clean := normalizeTags(tags)
+	if len(clean) == 0 {
+		return "[]"
+	}
+	data, _ := json.Marshal(clean)
+	return string(data)
+}
+
+func decodeTags(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return []string{}
+	}
+	var tags []string
+	if json.Unmarshal([]byte(raw), &tags) != nil || tags == nil {
+		return []string{}
+	}
+	return tags
+}
+
+func containsAllTags(actual []string, required []string) bool {
+	set := map[string]bool{}
+	for _, t := range actual {
+		set[t] = true
+	}
+	for _, r := range required {
+		if !set[r] {
+			return false
+		}
+	}
+	return true
 }

@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-lint:
+    name: Go Test, Vet & Web Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Go test
+        run: go test -count=1 ./...
+
+      - name: Go build
+        run: CGO_ENABLED=0 go build -o /tmp/chatgpt2api .
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify frontend syntax and bindings
+        run: |
+          node --check web/index.js
+          node -e '
+            const fs = require("fs");
+            const html = fs.readFileSync("web/index.html", "utf8");
+            const js = fs.readFileSync("web/index.js", "utf8");
+            const symbols = new Set([...html.matchAll(/<symbol\s+id="([^"]+)"/g)].map(m => m[1]));
+            const usedIcons = new Set([...html.matchAll(/<ui-icon[^>]*\s+name="([^"]+)"/g)].map(m => m[1]));
+            const missingIcons = [...usedIcons].filter(i => !symbols.has(i));
+            const templates = new Set([...html.matchAll(/<template\s+id="page-([^"]+)"/g)].map(m => m[1]));
+            const alpineDatas = new Set([...js.matchAll(/Alpine\.data\("([^"]+)"/g)].map(m => m[1]));
+            const routePages = [...js.matchAll(/page:\s*"([^"]+)"/g)].map(m => m[1]);
+            const missingTemplates = routePages.filter(p => !templates.has(p));
+            const xDataOnPage = [...html.matchAll(/<template\s+id="page-([^"]+)">\s*<div[^>]*x-data="([^"]+)"/g)].map(m => ({ page: m[1], data: m[2] }));
+            const missingData = xDataOnPage.filter(x => !alpineDatas.has(x.data));
+            if (missingIcons.length || missingTemplates.length || missingData.length) {
+              console.error({ missingIcons, missingTemplates, missingData });
+              process.exit(1);
+            }
+            console.log(`Frontend OK: ${symbols.size} icons, ${templates.size} templates, ${alpineDatas.size} Alpine components`);
+          '

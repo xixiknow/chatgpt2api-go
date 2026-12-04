@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
@@ -15,14 +17,19 @@ const maxActiveTasks = 10
 var ErrTooManyTasks = errors.New("进行中的任务太多了，请等一部分完成后再提交")
 
 type TaskService struct {
-	repo     *repository.Repository
-	ai       *AIService
-	config   *config.Config
+	repo    *repository.Repository
+	ai      *AIService
+	config  *config.Config
+	auth    *AuthService
+	mu      sync.Mutex
+	cancels map[int64]context.CancelFunc
 }
 
 func NewTaskService(repo *repository.Repository, ai *AIService, config *config.Config) *TaskService {
-	return &TaskService{repo: repo, ai: ai, config: config}
+	return &TaskService{repo: repo, ai: ai, config: config, cancels: map[int64]context.CancelFunc{}}
 }
+
+func (s *TaskService) SetAuth(auth *AuthService) { s.auth = auth }
 
 func (s *TaskService) List(ctx context.Context, ownerID string, ids []int64, types []string) ([]repository.Task, []int64, error) {
 	if err := s.CleanupExpired(ctx); err != nil {
@@ -49,12 +56,33 @@ func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, reques
 	if request.Model == "" || request.Model == "auto" {
 		request.Model = s.config.ImageModelName
 	}
+	if request.ClientTaskID != "" {
+		if existing, err := s.repo.TaskByClientID(ctx, identity.ID, request.ClientTaskID); err == nil {
+			return existing, nil
+		}
+	}
 	active, err := s.repo.CountActiveTasks(ctx, identity.ID)
 	if err != nil {
 		return repository.Task{}, err
 	}
 	if active >= maxActiveTasks {
 		return repository.Task{}, ErrTooManyTasks
+	}
+	if s.ai != nil && s.ai.filter != nil {
+		if err := s.ai.filter.Check(ctx, request.Prompt); err != nil {
+			return repository.Task{}, err
+		}
+	}
+	if s.ai != nil {
+		if err := s.ai.ValidateImageAccess(identity, request.Model); err != nil {
+			return repository.Task{}, err
+		}
+	}
+	count := max(1, request.Count)
+	if s.auth != nil {
+		if err := s.auth.ConsumeQuota(ctx, identity, "image", count); err != nil {
+			return repository.Task{}, err
+		}
 	}
 	if s.config.BaseURL != "" {
 		request.BaseURL = s.config.BaseURL
@@ -66,9 +94,12 @@ func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, reques
 		}
 	}
 	now := time.Now().UTC()
-	item := repository.Task{OwnerID: identity.ID, HistoryID: historyID, TurnID: turnID, Title: taskTitle, Type: kind, Status: "queued", Prompt: request.Prompt, Model: request.Model, Size: request.Size, Quality: request.Quality, OutputCount: request.Count, BaseURL: request.BaseURL, CreatedAt: now, UpdatedAt: now}
+	item := repository.Task{OwnerID: identity.ID, ClientTaskID: strings.TrimSpace(request.ClientTaskID), HistoryID: historyID, TurnID: turnID, Title: taskTitle, Type: kind, Status: "queued", Progress: "queued", Prompt: request.Prompt, Model: request.Model, Size: request.Size, Quality: request.Quality, OutputCount: count, BaseURL: request.BaseURL, CreatedAt: now, UpdatedAt: now}
 	item, err = s.repo.SaveTask(ctx, item)
 	if err != nil {
+		if s.auth != nil {
+			s.auth.RefundQuota(context.Background(), identity, "image", count)
+		}
 		return item, err
 	}
 	if item.HistoryID == nil {
@@ -79,40 +110,104 @@ func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, reques
 	}
 	item, err = s.repo.SaveTask(ctx, item)
 	if err == nil {
-		go s.runImage(identity, item, request)
+		runCtx, cancel := context.WithCancel(context.Background())
+		s.mu.Lock()
+		s.cancels[item.ID] = cancel
+		s.mu.Unlock()
+		go s.runImage(runCtx, identity, item, request)
+	} else if s.auth != nil {
+		s.auth.RefundQuota(context.Background(), identity, "image", count)
 	}
 	return item, err
 }
 
-func (s *TaskService) runImage(identity Identity, task repository.Task, request ImageRequest) {
-	ctx := context.Background()
+func (s *TaskService) Cancel(ctx context.Context, identity Identity, ids []int64) (int, error) {
+	canceled := 0
 	now := time.Now().UTC()
-	task.Status, task.Progress, task.StartedAt, task.UpdatedAt = "running", "", &now, now
-	s.repo.SaveTask(ctx, task)
+	for _, id := range ids {
+		item, err := s.repo.Task(ctx, identity.ID, id)
+		if err != nil {
+			continue
+		}
+		if item.Status != "queued" && item.Status != "running" {
+			continue
+		}
+		s.mu.Lock()
+		cancel := s.cancels[id]
+		delete(s.cancels, id)
+		s.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		item.Status = "canceled"
+		item.Error = "任务已取消"
+		item.Progress = ""
+		item.EndedAt = &now
+		item.UpdatedAt = now
+		if _, err := s.repo.SaveTask(ctx, item); err == nil {
+			canceled++
+			if s.auth != nil {
+				s.auth.RefundQuota(context.Background(), identity, "image", max(1, item.OutputCount))
+			}
+		}
+	}
+	return canceled, nil
+}
+
+func (s *TaskService) runImage(ctx context.Context, identity Identity, task repository.Task, request ImageRequest) {
+	defer func() {
+		s.mu.Lock()
+		delete(s.cancels, task.ID)
+		s.mu.Unlock()
+	}()
+	now := time.Now().UTC()
+	task.Status, task.Progress, task.StartedAt, task.UpdatedAt = "running", "selecting_account", &now, now
+	s.repo.SaveTask(context.Background(), task)
 	started := time.Now()
 	callLog := s.ai.logs.NewCallLog(identity, map[string]string{"image_generation": "/api/tasks/image-generation", "image_edit": "/api/tasks/image-edit"}[task.Type], task.Model, task.Type+" ", task.Prompt, started)
+	request.OwnerID = identity.ID
+	request.IsEdit = task.Type == "image_edit"
+	request.OnProgress = func(stage string) {
+		current, err := s.repo.Task(context.Background(), identity.ID, task.ID)
+		if err == nil && current.Status == "running" {
+			current.Progress = stage
+			current.UpdatedAt = time.Now().UTC()
+			s.repo.SaveTask(context.Background(), current)
+		}
+	}
 	results, err := s.ai.Images(ctx, request, callLog)
+	if current, lookupErr := s.repo.Task(context.Background(), identity.ID, task.ID); lookupErr == nil && current.Status == "canceled" {
+		return
+	}
 	ended := time.Now().UTC()
 	duration := int(time.Since(started).Milliseconds())
 	task.EndedAt, task.UpdatedAt, task.DurationMS = &ended, ended, &duration
 	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			task.Status, task.Error, task.Progress = "canceled", "任务已取消", ""
+			s.repo.SaveTask(context.Background(), task)
+			return
+		}
 		var imageErr *ImageError
 		if errors.As(err, &imageErr) {
 			task.ConversationID = imageErr.ConversationID
 			task.AccountEmail = imageErr.AccountEmail
 		}
 		task.Status, task.Error, task.Progress = "error", err.Error(), ""
-		s.repo.SaveTask(ctx, task)
+		s.repo.SaveTask(context.Background(), task)
+		if s.auth != nil {
+			s.auth.RefundQuota(context.Background(), identity, "image", max(1, task.OutputCount))
+		}
 		return
 	}
 	output := make([]repository.TaskResult, 0, len(results))
 	for index, result := range results {
 		output = append(output, repository.TaskResult{TaskID: task.ID, Position: index, Type: "image", Name: "image-" + strconv.Itoa(index+1) + ".png", URL: result.URL, RevisedPrompt: result.RevisedPrompt, ContentType: "image/png"})
 	}
-	s.repo.ReplaceTaskResults(ctx, task.ID, output)
+	s.repo.ReplaceTaskResults(context.Background(), task.ID, output)
 	task.InputTokens, task.OutputTokens, task.TotalTokens = imageTaskUsage(request, results)
 	task.Status, task.Progress = "success", ""
-	s.repo.SaveTask(ctx, task)
+	s.repo.SaveTask(context.Background(), task)
 }
 
 func (s *TaskService) CleanupExpired(ctx context.Context) error {

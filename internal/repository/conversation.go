@@ -61,3 +61,9 @@ func (r *Repository) DeleteConversations(ctx context.Context, ownerID string, co
 	result := db.Delete(&Conversation{})
 	return result.RowsAffected, result.Error
 }
+
+func (r *Repository) AllConversations(ctx context.Context) ([]Conversation, error) {
+	var items []Conversation
+	err := r.db.WithContext(ctx).Order("updated_at DESC").Find(&items).Error
+	return items, err
+}

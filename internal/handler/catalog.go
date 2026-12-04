@@ -30,8 +30,11 @@ func (h *CatalogHandler) list(c *gin.Context) {
 	data := make([]gin.H, 0, len(ids))
 	for _, id := range ids {
 		item := gin.H{"id": id, "object": "model", "created": 0, "owned_by": "chatgpt2api", "permission": []any{}, "root": id, "parent": nil}
-		if id == h.config.ImageModelName {
+		if spec, ok := service.ParseImageModelSpec(h.config.ImageModelName, id, ""); ok {
 			item["type"] = "image"
+			item["mode"] = spec.Mode
+			item["resolution"] = spec.Resolution
+			item["require_premium"] = spec.RequirePremium
 		}
 		data = append(data, item)
 	}

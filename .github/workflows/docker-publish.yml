@@ -2,15 +2,49 @@ name: Publish Docker Image
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override (defaults to upstream basketikun/chatgpt2api VERSION)"
+        required: false
+        default: ""
+
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
-  IMAGE_NAME: chatgpt2api
+  UPSTREAM_VERSION_URL: https://raw.githubusercontent.com/basketikun/chatgpt2api/main/VERSION
 
 jobs:
+  verify:
+    name: Verify Before Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Go vet & test
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Check frontend syntax
+        run: node --check web/index.js
+
   docker:
+    name: Build & Push Multi-Arch Image
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -19,6 +53,44 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Resolve image name and upstream version
+        id: info
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/${REPO_LOWER}" >> "$GITHUB_OUTPUT"
+
+          RAW_VER="${{ inputs.version }}"
+          SOURCE="workflow_dispatch"
+
+          if [ -z "$RAW_VER" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW_VER="${GITHUB_REF#refs/tags/v}"
+            SOURCE="git-tag"
+          fi
+
+          if [ -z "$RAW_VER" ]; then
+            UPSTREAM_VER="$(curl -fsSL --max-time 10 "${UPSTREAM_VERSION_URL}" 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+            if [[ "$UPSTREAM_VER" =~ ^v?[0-9]+\.[0-9]+(\.[0-9]+)?([+-][0-9A-Za-z.-]+)?$ ]]; then
+              RAW_VER="$UPSTREAM_VER"
+              SOURCE="upstream(basketikun/chatgpt2api)"
+            else
+              RAW_VER="$(head -n 1 VERSION | tr -d '[:space:]')"
+              SOURCE="local(VERSION)"
+            fi
+          fi
+
+          CLEAN_VER="${RAW_VER#v}"
+          MAJOR_MINOR=""
+          if [[ "$CLEAN_VER" =~ ^([0-9]+\.[0-9]+) ]]; then
+            MAJOR_MINOR="${BASH_REMATCH[1]}"
+          fi
+
+          echo "Resolved version: ${CLEAN_VER} (source: ${SOURCE})"
+          echo "version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+          echo "major_minor=${MAJOR_MINOR}" >> "$GITHUB_OUTPUT"
+          echo "version_source=${SOURCE}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -39,13 +111,18 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}
+          images: ${{ steps.info.outputs.image }}
           tags: |
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-            type=ref,event=tag
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=${{ steps.info.outputs.version }}
+            type=raw,value=v${{ steps.info.outputs.version }}
+            type=raw,value=${{ steps.info.outputs.major_minor }},enable=${{ steps.info.outputs.major_minor != '' }}
             type=sha
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.info.outputs.version }}
+            org.opencontainers.image.title=chatgpt2api-go
+            org.opencontainers.image.description=ChatGPT2API Go edition with native/upscaled 2K/4K, 6-bucket quotas, CDK, public gallery, R2 backup, and auto-register
 
       - name: Build and push image
         uses: docker/build-push-action@v6
@@ -59,3 +136,18 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Write job summary
+        shell: bash
+        run: |
+          {
+            echo "### Published Container Image"
+            echo "- **Image**: \`${{ steps.info.outputs.image }}\`"
+            echo "- **Version**: \`${{ steps.info.outputs.version }}\` (from \`${{ steps.info.outputs.version_source }}\`)"
+            echo "- **Platforms**: \`linux/amd64\`, \`linux/arm64\`"
+            echo ""
+            echo "#### Tags"
+            echo '```'
+            echo "${{ steps.meta.outputs.tags }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

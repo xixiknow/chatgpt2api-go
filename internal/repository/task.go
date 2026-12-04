@@ -11,6 +11,7 @@ import (
 type Task struct {
 	ID             int64  `gorm:"primaryKey"`
 	OwnerID        string `gorm:"size:255;not null;index"`
+	ClientTaskID   string `gorm:"size:128;not null;default:'';index"`
 	HistoryID      *int64 `gorm:"index"`
 	TurnID         *int64 `gorm:"index"`
 	Title          string `gorm:"size:255;not null"`
@@ -75,6 +76,20 @@ func (r *Repository) CountActiveTasks(ctx context.Context, ownerID string) (int6
 	return count, err
 }
 
+func (r *Repository) TaskByClientID(ctx context.Context, ownerID string, clientTaskID string) (Task, error) {
+	if clientTaskID == "" {
+		return Task{}, ErrNotFound
+	}
+	var item Task
+	if err := r.db.WithContext(ctx).Preload("Results", func(db *gorm.DB) *gorm.DB { return db.Order("position") }).Where("owner_id = ? AND client_task_id = ?", ownerID, clientTaskID).Order("id DESC").First(&item).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return Task{}, ErrNotFound
+		}
+		return Task{}, err
+	}
+	return item, nil
+}
+
 func (r *Repository) Task(ctx context.Context, ownerID string, id int64) (Task, error) {
 	var item Task
 	if err := r.db.WithContext(ctx).Preload("Results", func(db *gorm.DB) *gorm.DB { return db.Order("position") }).Where("owner_id = ? AND id = ?", ownerID, id).First(&item).Error; err != nil {
@@ -93,7 +108,7 @@ func (r *Repository) SaveTask(ctx context.Context, item Task) (Task, error) {
 		}
 		return item, nil
 	}
-	values := map[string]any{"title": item.Title, "history_id": item.HistoryID, "turn_id": item.TurnID, "type": item.Type, "status": item.Status, "prompt": item.Prompt, "prompt_deleted": item.PromptDeleted, "results_deleted": item.ResultsDeleted, "model": item.Model, "size": item.Size, "quality": item.Quality, "output_count": item.OutputCount, "conversation_id": item.ConversationID, "base_url": item.BaseURL, "error": item.Error, "progress": item.Progress, "account_email": item.AccountEmail, "duration_ms": item.DurationMS, "input_tokens": item.InputTokens, "output_tokens": item.OutputTokens, "total_tokens": item.TotalTokens, "updated_at": item.UpdatedAt, "started_at": item.StartedAt, "ended_at": item.EndedAt}
+	values := map[string]any{"client_task_id": item.ClientTaskID, "title": item.Title, "history_id": item.HistoryID, "turn_id": item.TurnID, "type": item.Type, "status": item.Status, "prompt": item.Prompt, "prompt_deleted": item.PromptDeleted, "results_deleted": item.ResultsDeleted, "model": item.Model, "size": item.Size, "quality": item.Quality, "output_count": item.OutputCount, "conversation_id": item.ConversationID, "base_url": item.BaseURL, "error": item.Error, "progress": item.Progress, "account_email": item.AccountEmail, "duration_ms": item.DurationMS, "input_tokens": item.InputTokens, "output_tokens": item.OutputTokens, "total_tokens": item.TotalTokens, "updated_at": item.UpdatedAt, "started_at": item.StartedAt, "ended_at": item.EndedAt}
 	if err := r.db.WithContext(ctx).Model(&Task{}).Where("id = ?", item.ID).Updates(values).Error; err != nil {
 		return Task{}, err
 	}
@@ -121,11 +136,11 @@ func (r *Repository) FailRunningTasks(ctx context.Context, now time.Time) error 
 
 func (r *Repository) DeleteFinishedTasksBefore(ctx context.Context, cutoff time.Time) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		ids := tx.Model(&Task{}).Select("id").Where("status IN ? AND updated_at < ?", []string{"success", "error"}, cutoff)
+		ids := tx.Model(&Task{}).Select("id").Where("status IN ? AND updated_at < ?", []string{"success", "error", "canceled"}, cutoff)
 		if err := tx.Where("task_id IN (?)", ids).Delete(&TaskResult{}).Error; err != nil {
 			return err
 		}
-		return tx.Where("status IN ? AND updated_at < ?", []string{"success", "error"}, cutoff).Delete(&Task{}).Error
+		return tx.Where("status IN ? AND updated_at < ?", []string{"success", "error", "canceled"}, cutoff).Delete(&Task{}).Error
 	})
 }
 

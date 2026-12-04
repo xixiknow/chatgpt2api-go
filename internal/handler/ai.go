@@ -25,11 +25,13 @@ import (
 type AIHandler struct {
 	service *service.AIService
 	logs    *service.LogService
+	auth    *service.AuthService
 }
 
 func NewAIHandler(ai *service.AIService, logs *service.LogService) *AIHandler {
 	return &AIHandler{service: ai, logs: logs}
 }
+func (h *AIHandler) SetAuth(auth *service.AuthService) { h.auth = auth }
 func (h *AIHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.POST("/images/generations", h.images)
 	router.POST("/images/edits", h.images)
@@ -77,13 +79,28 @@ func (h *AIHandler) chat(c *gin.Context) {
 	if options, ok := body["stream_options"].(map[string]any); ok {
 		includeUsage, _ = options["include_usage"].(bool)
 	}
+	idObj := identity(c)
 	requestData, _ := json.Marshal(messages)
-	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "文本生成", string(requestData), time.Now())
+	callLog := h.logs.NewCallLog(idObj, c.Request.URL.Path, model, "文本生成", string(requestData), time.Now())
+	accountType, _ := body["account_type"].(string)
+	forceSwitch, _ := body["force_switch_account"].(bool)
+	excludeAccount, _ := body["exclude_account"].(string)
+	textOpts := service.TextOptions{AccountType: accountType, ForceSwitchAccount: forceSwitch, ExcludeAccount: excludeAccount}
 	if h.service.IsImageModel(model) || imageModalityRequested(body["modalities"]) {
 		id, created := service.NewID("chatcmpl-"), time.Now().Unix()
 		request := imageRequestFromMessages(messages, model, body, requestBaseURL(c))
+		request.OwnerID = idObj.ID
+		if h.auth != nil {
+			if err := h.auth.ConsumeQuota(c.Request.Context(), idObj, "image", max(1, request.Count)); err != nil {
+				writeError(c, http.StatusPaymentRequired, err)
+				return
+			}
+		}
 		results, err := h.service.Images(c.Request.Context(), request, callLog)
 		if err != nil {
+			if h.auth != nil {
+				h.auth.RefundQuota(context.Background(), idObj, "image", max(1, request.Count))
+			}
 			writeImageError(c, err)
 			return
 		}
@@ -107,10 +124,16 @@ func (h *AIHandler) chat(c *gin.Context) {
 		c.Writer.Flush()
 		return
 	}
+	if h.auth != nil {
+		if err := h.auth.ConsumeQuota(c.Request.Context(), idObj, "chat", 1); err != nil {
+			writeError(c, http.StatusPaymentRequired, err)
+			return
+		}
+	}
 	cacheKey := h.service.ProtocolCacheKey("chat.completions", body, messages, stream)
 	if stream {
 		var cached []gin.H
-		if !search && h.service.CachedProtocol(cacheKey, true, &cached) {
+		if !search && !forceSwitch && h.service.CachedProtocol(cacheKey, true, &cached) {
 			startSSE(c)
 			for _, event := range cached {
 				writeSSE(c, event)
@@ -131,11 +154,14 @@ func (h *AIHandler) chat(c *gin.Context) {
 		output := strings.Builder{}
 		success := true
 		if functionTools {
-			text, err := h.service.Text(c.Request.Context(), model, messages, effort, search, nil, callLog)
+			text, err := h.service.TextWithOptions(c.Request.Context(), model, messages, effort, search, textOpts, nil, callLog)
 			output.WriteString(text)
 			calls := protocol.ParseToolCalls(text)
 			if err != nil {
 				success = false
+				if h.auth != nil {
+					h.auth.RefundQuota(context.Background(), idObj, "chat", 1)
+				}
 				emit(gin.H{"error": gin.H{"message": err.Error(), "type": "upstream_error"}})
 			} else {
 				delta := gin.H{"content": protocol.VisibleToolText(text)}
@@ -150,13 +176,16 @@ func (h *AIHandler) chat(c *gin.Context) {
 				emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": reason}}})
 			}
 		} else {
-			_, err := h.service.Text(c.Request.Context(), model, messages, effort, search, func(delta string) error {
+			_, err := h.service.TextWithOptions(c.Request.Context(), model, messages, effort, search, textOpts, func(delta string) error {
 				output.WriteString(delta)
 				emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]string{"content": delta}, "finish_reason": nil}}})
 				return nil
 			}, callLog)
 			if err != nil {
 				success = false
+				if h.auth != nil {
+					h.auth.RefundQuota(context.Background(), idObj, "chat", 1)
+				}
 				emit(gin.H{"error": gin.H{"message": err.Error(), "type": "upstream_error"}})
 			} else {
 				emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}})
@@ -165,7 +194,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 		if includeUsage {
 			emit(gin.H{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{}, "usage": service.CompletionUsage(messages, output.String(), model)})
 		}
-		if success && !search {
+		if success && !search && !forceSwitch {
 			h.service.StoreProtocol(cacheKey, true, events)
 		}
 		c.Writer.WriteString("data: [DONE]\n\n")
@@ -173,14 +202,21 @@ func (h *AIHandler) chat(c *gin.Context) {
 		return
 	}
 	var cached gin.H
-	if !search && h.service.CachedProtocol(cacheKey, false, &cached) {
+	if !search && !forceSwitch && h.service.CachedProtocol(cacheKey, false, &cached) {
 		c.JSON(http.StatusOK, cached)
 		callLog.Save("命中缓存", "success", nil)
 		return
 	}
 	id, created := service.NewID("chatcmpl-"), time.Now().Unix()
-	text, err := h.service.Text(c.Request.Context(), model, messages, effort, search, nil, callLog)
+	text, err := h.service.TextWithOptions(c.Request.Context(), model, messages, effort, search, textOpts, nil, callLog)
 	if err != nil {
+		if h.auth != nil {
+			h.auth.RefundQuota(context.Background(), idObj, "chat", 1)
+		}
+		if errors.Is(err, service.ErrContentBlocked) {
+			writeError(c, http.StatusBadRequest, err)
+			return
+		}
 		writeError(c, http.StatusBadGateway, err)
 		return
 	}
@@ -243,14 +279,29 @@ func (h *AIHandler) responses(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, errors.New("input text is required for web_search"))
 		return
 	}
+	idObj := identity(c)
 	requestData, _ := json.Marshal(messages)
-	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "Responses", string(requestData), time.Now())
+	callLog := h.logs.NewCallLog(idObj, c.Request.URL.Path, model, "Responses", string(requestData), time.Now())
+	accountType, _ := body["account_type"].(string)
+	forceSwitch, _ := body["force_switch_account"].(bool)
+	excludeAccount, _ := body["exclude_account"].(string)
+	textOpts := service.TextOptions{AccountType: accountType, ForceSwitchAccount: forceSwitch, ExcludeAccount: excludeAccount}
 	if imageGenerationRequested(body["tools"]) {
 		id, created := service.NewID("resp_"), time.Now().Unix()
 		request := imageRequestFromMessages(messages, model, body, requestBaseURL(c))
+		request.OwnerID = idObj.ID
 		request.ResponseFormat = "b64_json"
+		if h.auth != nil {
+			if err := h.auth.ConsumeQuota(c.Request.Context(), idObj, "image", max(1, request.Count)); err != nil {
+				writeError(c, http.StatusPaymentRequired, err)
+				return
+			}
+		}
 		results, err := h.service.Images(c.Request.Context(), request, callLog)
 		if err != nil {
+			if h.auth != nil {
+				h.auth.RefundQuota(context.Background(), idObj, "image", max(1, request.Count))
+			}
 			writeImageError(c, err)
 			return
 		}
@@ -273,9 +324,15 @@ func (h *AIHandler) responses(c *gin.Context) {
 		c.JSON(http.StatusOK, response)
 		return
 	}
+	if h.auth != nil {
+		if err := h.auth.ConsumeQuota(c.Request.Context(), idObj, "chat", 1); err != nil {
+			writeError(c, http.StatusPaymentRequired, err)
+			return
+		}
+	}
 	cacheKey := h.service.ProtocolCacheKey("responses", body, messages, stream)
 	if stream {
-		if !search {
+		if !search && !forceSwitch {
 			var cached []gin.H
 			if h.service.CachedProtocol(cacheKey, true, &cached) {
 				startSSE(c)
@@ -314,16 +371,19 @@ func (h *AIHandler) responses(c *gin.Context) {
 		var err error
 		if functionTools {
 			var value string
-			value, err = h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, nil, callLog)
+			value, err = h.service.TextWithOptions(c.Request.Context(), model, messages, thinkingEffort(body), search, textOpts, nil, callLog)
 			text.WriteString(value)
 		} else {
-			_, err = h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, func(delta string) error {
+			_, err = h.service.TextWithOptions(c.Request.Context(), model, messages, thinkingEffort(body), search, textOpts, func(delta string) error {
 				text.WriteString(delta)
 				emit(gin.H{"type": "response.output_text.delta", "item_id": itemID, "output_index": outputIndex, "content_index": 0, "delta": delta})
 				return nil
 			}, callLog)
 		}
 		if err != nil {
+			if h.auth != nil {
+				h.auth.RefundQuota(context.Background(), idObj, "chat", 1)
+			}
 			emit(gin.H{"type": "error", "error": gin.H{"message": err.Error()}})
 		} else {
 			response := responseObject(id, model, created, text.String(), messages)
@@ -363,7 +423,7 @@ func (h *AIHandler) responses(c *gin.Context) {
 		c.Writer.Flush()
 		return
 	}
-	if !search {
+	if !search && !forceSwitch {
 		var cached gin.H
 		if h.service.CachedProtocol(cacheKey, false, &cached) {
 			c.JSON(http.StatusOK, cached)
@@ -372,8 +432,11 @@ func (h *AIHandler) responses(c *gin.Context) {
 		}
 	}
 	id, created := service.NewID("resp_"), time.Now().Unix()
-	text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, nil, callLog)
+	text, err := h.service.TextWithOptions(c.Request.Context(), model, messages, thinkingEffort(body), search, textOpts, nil, callLog)
 	if err != nil {
+		if h.auth != nil {
+			h.auth.RefundQuota(context.Background(), idObj, "chat", 1)
+		}
 		writeError(c, http.StatusBadGateway, err)
 		return
 	}
@@ -477,13 +540,25 @@ func (h *AIHandler) images(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
+	idObj := identity(c)
+	request.OwnerID = idObj.ID
 	summary := "文生图"
 	if strings.HasSuffix(c.Request.URL.Path, "/edits") {
 		summary = "图生图"
+		request.IsEdit = true
 	}
-	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, request.Model, summary, request.Prompt, time.Now())
+	if h.auth != nil {
+		if err := h.auth.ConsumeQuota(c.Request.Context(), idObj, "image", max(1, request.Count)); err != nil {
+			writeError(c, http.StatusPaymentRequired, err)
+			return
+		}
+	}
+	callLog := h.logs.NewCallLog(idObj, c.Request.URL.Path, request.Model, summary, request.Prompt, time.Now())
 	results, err := h.service.Images(c.Request.Context(), request, callLog)
 	if err != nil {
+		if h.auth != nil {
+			h.auth.RefundQuota(context.Background(), idObj, "image", max(1, request.Count))
+		}
 		writeImageError(c, err)
 		return
 	}
@@ -516,7 +591,7 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 		if err := c.Request.ParseMultipartForm(0); err != nil {
 			return result, err
 		}
-		result.Prompt, result.Model, result.Size, result.Quality, result.ResponseFormat = c.PostForm("prompt"), c.DefaultPostForm("model", result.Model), c.PostForm("size"), c.DefaultPostForm("quality", result.Quality), c.DefaultPostForm("response_format", result.ResponseFormat)
+		result.Prompt, result.Model, result.Size, result.Quality, result.Resolution, result.ClientTaskID, result.ResponseFormat = c.PostForm("prompt"), c.DefaultPostForm("model", result.Model), c.PostForm("size"), c.DefaultPostForm("quality", result.Quality), c.PostForm("resolution"), c.PostForm("client_task_id"), c.DefaultPostForm("response_format", result.ResponseFormat)
 		count, err := strconv.Atoi(c.DefaultPostForm("n", "1"))
 		if err != nil {
 			return result, errors.New("n must be an integer")
@@ -621,6 +696,12 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 	}
 	if value, ok := body["quality"].(string); ok && value != "" {
 		result.Quality = value
+	}
+	if value, ok := body["resolution"].(string); ok && value != "" {
+		result.Resolution = value
+	}
+	if value, ok := body["client_task_id"].(string); ok && value != "" {
+		result.ClientTaskID = value
 	}
 	if value, ok := body["response_format"].(string); ok && value != "" {
 		result.ResponseFormat = value
