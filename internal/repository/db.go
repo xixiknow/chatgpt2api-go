@@ -56,7 +56,7 @@ func Open(databaseURL string) (*Repository, error) {
 		sqlDB.SetMaxOpenConns(50)
 		sqlDB.SetMaxIdleConns(10)
 	}
-	models := []any{&Account{}, &APIKey{}, &Conversation{}, &File{}, &Log{}, &Task{}, &TaskResult{}, &CPA{}, &Sub{}, &CDK{}, &GalleryItem{}}
+	models := []any{&Account{}, &APIKey{}, &KeyGroup{}, &Conversation{}, &File{}, &Log{}, &Task{}, &TaskResult{}, &CPA{}, &Sub{}, &CDK{}, &GalleryItem{}}
 	if db.Dialector.Name() == "sqlite" {
 		err = migrateSQLite(db, models)
 	} else {

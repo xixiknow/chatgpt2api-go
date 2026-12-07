@@ -2,129 +2,236 @@ package service
 
 import (
 	"context"
-	"sort"
-	"strconv"
+	"slices"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
-	"github.com/basketikun/chatgpt2api/internal/repository"
-	chatgpt "github.com/basketikun/chatgpt2api/internal/upstream"
 )
 
 type CatalogService struct {
-	accounts  *AccountService
-	proxy     *ProxyService
-	config    *config.Config
-	mu        sync.Mutex
-	expiresAt time.Time
-	signature string
-	models    map[string]map[string]bool
+	accounts *AccountService
+	proxy    *ProxyService
+	config   *config.Config
+	registry *ModelRegistry
 }
 
-func NewCatalogService(accounts *AccountService, proxy *ProxyService, config *config.Config) *CatalogService {
-	return &CatalogService{accounts: accounts, proxy: proxy, config: config, models: map[string]map[string]bool{}}
+func NewCatalogService(accounts *AccountService, proxy *ProxyService, cfg *config.Config) *CatalogService {
+	return &CatalogService{
+		accounts: accounts,
+		proxy:    proxy,
+		config:   cfg,
+		registry: NewModelRegistry(proxy, cfg, "data"),
+	}
 }
 
+func (s *CatalogService) SetRegistryCacheDir(dir string) {
+	if s.registry != nil {
+		s.registry.SetCacheDir(dir)
+	}
+}
+
+func (s *CatalogService) StartScheduler(ctx context.Context) {
+	if s.registry != nil {
+		s.registry.StartScheduler(ctx)
+	}
+}
+
+func (s *CatalogService) Sync(ctx context.Context, force bool) ModelRegistryState {
+	return s.registry.Sync(ctx, force)
+}
+
+// GlobalEnabledModels returns the globally exposed clean OpenAI image models.
+func (s *CatalogService) GlobalEnabledModels(ctx context.Context, refresh bool) []DiscoveredImageModel {
+	mc := s.config.ModelCatalogSnapshot()
+	var state ModelRegistryState
+	if refresh {
+		state = s.registry.Sync(ctx, true)
+	} else {
+		state = s.registry.State(mc.IncludeDated)
+	}
+
+	byID := make(map[string]DiscoveredImageModel, len(state.Models))
+	for _, m := range state.Models {
+		byID[strings.ToLower(m.ID)] = m
+	}
+
+	var enabledIDs []string
+	if mc.Configured {
+		enabledIDs = mc.EnabledModels
+	} else {
+		enabledIDs = DefaultEnabledImageModels()
+	}
+
+	defaultsByID := map[string]ImageModelSpec{}
+	for _, spec := range DefaultImageModels() {
+		defaultsByID[spec.ModelID] = spec
+	}
+
+	seen := make(map[string]bool, len(enabledIDs))
+	result := make([]DiscoveredImageModel, 0, len(enabledIDs))
+	for _, rawID := range enabledIDs {
+		id := strings.ToLower(strings.TrimSpace(rawID))
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if item, ok := byID[id]; ok {
+			result = append(result, item)
+			continue
+		}
+		result = append(result, buildDiscoveredImageModel(id, state.Source, []string{"/v1/images/generations", "/v1/images/edits"}, defaultsByID))
+	}
+	return result
+}
+
+// ListForIdentity returns the exposed standard image models visible to the caller's identity/group.
+func (s *CatalogService) ListForIdentity(ctx context.Context, id Identity, refresh bool) ([]DiscoveredImageModel, error) {
+	global := s.GlobalEnabledModels(ctx, refresh)
+	if id.Role == "admin" || len(id.AllowedModels) == 0 {
+		return global, nil
+	}
+	allowed := make(map[string]bool, len(id.AllowedModels))
+	for _, m := range id.AllowedModels {
+		if trimmed := strings.ToLower(strings.TrimSpace(m)); trimmed != "" {
+			allowed[trimmed] = true
+		}
+	}
+	filtered := make([]DiscoveredImageModel, 0, len(global))
+	for _, item := range global {
+		if allowed[strings.ToLower(item.ID)] {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered, nil
+}
+
+// List returns the globally exposed image model IDs.
 func (s *CatalogService) List(ctx context.Context, refresh bool) ([]string, error) {
-	counts, err := s.accounts.repo.AccountTypeCounts(ctx)
-	if err != nil {
-		return nil, err
+	items := s.GlobalEnabledModels(ctx, refresh)
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.ID)
 	}
-	types := make([]string, 0, len(counts))
-	total := int64(0)
-	for accountType, count := range counts {
-		types = append(types, accountType)
-		total += count
-	}
-	sort.Strings(types)
-	parts := make([]string, 0, len(types))
-	for _, accountType := range types {
-		parts = append(parts, accountType+":"+strconv.FormatInt(counts[accountType], 10))
-	}
-	signature := strings.Join(parts, ",")
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if refresh || signature != s.signature || time.Now().After(s.expiresAt) {
-		accounts, err := s.accounts.repo.ActiveAccounts(ctx)
-		if err != nil {
-			return nil, err
-		}
-		groups := map[string][]repository.Account{}
-		for _, account := range accounts {
-			groups[account.Type] = append(groups[account.Type], account)
-		}
-		next := map[string]map[string]bool{}
-		for accountType, items := range groups {
-			models, ok := s.fetch(ctx, items)
-			if ok {
-				next[accountType] = models
-			} else if previous := s.models[accountType]; previous != nil {
-				next[accountType] = previous
-			}
-		}
-		s.models, s.signature, s.expiresAt = next, signature, time.Now().Add(300*time.Second)
-	}
-	union := map[string]bool{}
-	for _, models := range s.models {
-		for model := range models {
-			union[model] = true
-		}
-	}
-	for _, spec := range ImageModelIDs(s.config.ImageModelName) {
-		union[spec.ModelID] = true
-	}
-	result := make([]string, 0, len(union))
-	for model := range union {
-		result = append(result, model)
-	}
-	sort.Strings(result)
-	return result, nil
+	return ids, nil
 }
 
+// IsModelAllowed checks whether the caller is allowed to invoke requestedModel under global strict allowlist & group rules.
+func (s *CatalogService) IsModelAllowed(ctx context.Context, id Identity, requestedModel string) bool {
+	trimmed := strings.TrimSpace(requestedModel)
+	if trimmed == "" || strings.EqualFold(trimmed, "auto") {
+		return true
+	}
+	spec, ok := ParseImageModelSpec(s.config.ImageModelName, trimmed, "")
+	if !ok {
+		return false
+	}
+	canonical := strings.ToLower(strings.TrimSpace(spec.BaseModel))
+	if canonical == "" {
+		canonical = strings.ToLower(trimmed)
+	}
+
+	// Group-level model restriction always applies when non-empty.
+	if id.Role != "admin" && len(id.AllowedModels) > 0 {
+		matched := false
+		for _, m := range id.AllowedModels {
+			if strings.EqualFold(strings.TrimSpace(m), canonical) || strings.EqualFold(strings.TrimSpace(m), trimmed) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+
+	mc := s.config.ModelCatalogSnapshot()
+	if !mc.StrictAllowlist {
+		return true
+	}
+	enabled := s.GlobalEnabledModels(ctx, false)
+	for _, item := range enabled {
+		if strings.EqualFold(item.ID, canonical) || strings.EqualFold(item.ID, trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
+// AdminCatalog returns the open-source sync state, discovered image models, and currently enabled model IDs for the settings UI.
+func (s *CatalogService) AdminCatalog(ctx context.Context, refresh bool) map[string]any {
+	mc := s.config.ModelCatalogSnapshot()
+	var state ModelRegistryState
+	if refresh {
+		state = s.registry.Sync(ctx, true)
+	} else {
+		state = s.registry.State(mc.IncludeDated)
+	}
+
+	enabledList := mc.EnabledModels
+	if !mc.Configured {
+		enabledList = DefaultEnabledImageModels()
+	}
+	enabledSet := make(map[string]bool, len(enabledList))
+	for _, id := range enabledList {
+		enabledSet[strings.ToLower(strings.TrimSpace(id))] = true
+	}
+
+	// Include any custom enabled models not in discovered list so admins can always inspect/toggle them.
+	discovered := make([]DiscoveredImageModel, 0, len(state.Models)+len(enabledList))
+	seen := make(map[string]bool, len(state.Models))
+	for _, m := range state.Models {
+		discovered = append(discovered, m)
+		seen[strings.ToLower(m.ID)] = true
+	}
+	defaultsByID := map[string]ImageModelSpec{}
+	for _, spec := range DefaultImageModels() {
+		defaultsByID[spec.ModelID] = spec
+	}
+	for _, id := range enabledList {
+		lower := strings.ToLower(strings.TrimSpace(id))
+		if lower != "" && !seen[lower] {
+			discovered = append(discovered, buildDiscoveredImageModel(lower, "custom", nil, defaultsByID))
+			seen[lower] = true
+		}
+	}
+
+	items := make([]map[string]any, 0, len(discovered))
+	for _, m := range discovered {
+		items = append(items, map[string]any{
+			"id":                  m.ID,
+			"display_name":        m.DisplayName,
+			"created":             m.Created,
+			"requires_codex":      m.RequiresCodex,
+			"uses_codex_direct":   m.UsesCodexDirect,
+			"supported_endpoints": m.SupportedEndpoints,
+			"dated":               m.Dated,
+			"source":              m.Source,
+			"enabled":             enabledSet[strings.ToLower(m.ID)],
+		})
+	}
+
+	exposed := make([]string, 0, len(enabledList))
+	for _, m := range discovered {
+		if enabledSet[strings.ToLower(m.ID)] && !slices.Contains(exposed, m.ID) {
+			exposed = append(exposed, m.ID)
+		}
+	}
+
+	return map[string]any{
+		"source":         state.Source,
+		"hash":           state.Hash,
+		"last_synced_at": state.LastSyncedAt,
+		"last_error":     state.LastError,
+		"configured":     mc.Configured,
+		"strict":         mc.StrictAllowlist,
+		"include_dated":  mc.IncludeDated,
+		"enabled_models": exposed,
+		"models":         items,
+	}
+}
+
+// AccountTypesForModel returns nil so text chat continues scheduling across active accounts
+// without depending on scraping web /backend-api/models.
 func (s *CatalogService) AccountTypesForModel(ctx context.Context, model string) (map[string]bool, error) {
-	if _, err := s.List(ctx, false); err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	result := map[string]bool{}
-	for accountType, models := range s.models {
-		if models[model] {
-			result[accountType] = true
-		}
-	}
-	return result, nil
-}
-
-func (s *CatalogService) fetch(ctx context.Context, accounts []repository.Account) (map[string]bool, bool) {
-	attempted := map[string]bool{}
-	for _, account := range accounts {
-		token, err := s.accounts.RefreshToken(ctx, account.AccessToken, false)
-		if err != nil || attempted[token] {
-			continue
-		}
-		attempted[token] = true
-		current, err := s.accounts.Account(ctx, token)
-		if err != nil {
-			continue
-		}
-		items, err := chatgpt.NewOpenAIBackendAPI(token, current.Proxy, s.proxy, s.config).WithAccountID(current.AccountID).ListModels(ctx)
-		if err != nil {
-			continue
-		}
-		models := map[string]bool{}
-		for _, item := range items {
-			id, _ := item["slug"].(string)
-			if id == "" {
-				id, _ = item["id"].(string)
-			}
-			if id != "" {
-				models[id] = true
-			}
-		}
-		return models, true
-	}
-	return nil, false
+	return nil, nil
 }

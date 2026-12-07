@@ -33,6 +33,10 @@ func (h *AuthHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.DELETE("/auth/users/:keyID", h.delete)
 	router.GET("/auth/users/:keyID/key", h.revealKey)
 	router.POST("/auth/users/:keyID/regenerate", h.regenerate)
+	router.GET("/auth/groups", h.listGroups)
+	router.POST("/auth/groups", h.createGroup)
+	router.POST("/auth/groups/:groupID", h.updateGroup)
+	router.DELETE("/auth/groups/:groupID", h.deleteGroup)
 }
 
 func (h *AuthHandler) login(c *gin.Context) {
@@ -55,7 +59,12 @@ func (h *AuthHandler) me(c *gin.Context) {
 
 func (h *AuthHandler) list(c *gin.Context) {
 	items, err := h.service.List(c.Request.Context())
-	writeResult(c, gin.H{"items": toAPIKeyResponses(items)}, err)
+	if err != nil {
+		writeResult(c, nil, err)
+		return
+	}
+	groups, _ := h.service.GroupsMap(c.Request.Context())
+	writeResult(c, gin.H{"items": toAPIKeyResponses(items, groups)}, nil)
 }
 
 func (h *AuthHandler) create(c *gin.Context) {
@@ -66,14 +75,15 @@ func (h *AuthHandler) create(c *gin.Context) {
 	}
 	item, err := h.service.CreateFull(c.Request.Context(), service.CreateKeyInput{
 		Name: body.Name, Key: body.Key, Tier: body.AccountTier,
-		Plan: body.Plan, Route: body.Route, Quota: body.QuotaInput,
+		Plan: body.Plan, Route: body.Route, GroupID: body.GroupID, Quota: body.QuotaInput,
 	})
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
 	items, err := h.service.List(c.Request.Context())
-	writeResult(c, gin.H{"item": toAPIKeyResponse(item), "items": toAPIKeyResponses(items)}, err)
+	groups, _ := h.service.GroupsMap(c.Request.Context())
+	writeResult(c, gin.H{"item": toAPIKeyResponse(item, groups), "items": toAPIKeyResponses(items, groups)}, err)
 }
 
 func (h *AuthHandler) update(c *gin.Context) {
@@ -84,7 +94,7 @@ func (h *AuthHandler) update(c *gin.Context) {
 	}
 	item, err := h.service.UpdateFull(c.Request.Context(), c.Param("keyID"), service.UpdateKeyInput{
 		Name: body.Name, Enabled: body.Enabled, Key: body.Key, Tier: body.AccountTier,
-		Plan: body.Plan, Route: body.Route, Quota: body.QuotaInput,
+		Plan: body.Plan, Route: body.Route, GroupID: body.GroupID, Quota: body.QuotaInput,
 	})
 	if errors.Is(err, repository.ErrNotFound) {
 		writeError(c, http.StatusNotFound, errors.New("这条用户密钥不存在，可能已经被删除"))
@@ -95,7 +105,8 @@ func (h *AuthHandler) update(c *gin.Context) {
 		return
 	}
 	items, err := h.service.List(c.Request.Context())
-	writeResult(c, gin.H{"item": toAPIKeyResponse(item), "items": toAPIKeyResponses(items)}, err)
+	groups, _ := h.service.GroupsMap(c.Request.Context())
+	writeResult(c, gin.H{"item": toAPIKeyResponse(item, groups), "items": toAPIKeyResponses(items, groups)}, err)
 }
 
 func (h *AuthHandler) revealKey(c *gin.Context) {
@@ -127,7 +138,8 @@ func (h *AuthHandler) regenerate(c *gin.Context) {
 		return
 	}
 	items, _ := h.service.List(c.Request.Context())
-	c.JSON(http.StatusOK, gin.H{"item": toAPIKeyResponse(item), "key": item.Key, "items": toAPIKeyResponses(items)})
+	groups, _ := h.service.GroupsMap(c.Request.Context())
+	c.JSON(http.StatusOK, gin.H{"item": toAPIKeyResponse(item, groups), "key": item.Key, "items": toAPIKeyResponses(items, groups)})
 }
 
 func (h *AuthHandler) delete(c *gin.Context) {
@@ -140,26 +152,93 @@ func (h *AuthHandler) delete(c *gin.Context) {
 	if err == nil {
 		err = listErr
 	}
-	writeResult(c, gin.H{"items": toAPIKeyResponses(items)}, err)
+	groups, _ := h.service.GroupsMap(c.Request.Context())
+	writeResult(c, gin.H{"items": toAPIKeyResponses(items, groups)}, err)
 }
 
-func toAPIKeyResponse(item repository.APIKey) APIKeyResponse {
+func (h *AuthHandler) listGroups(c *gin.Context) {
+	items, err := h.service.ListGroups(c.Request.Context())
+	writeResult(c, gin.H{"items": items}, err)
+}
+
+func (h *AuthHandler) createGroup(c *gin.Context) {
+	var body KeyGroupRequest
+	if err := c.ShouldBindJSON(&body); err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("参数格式不正确"))
+		return
+	}
+	item, err := h.service.CreateGroup(c.Request.Context(), service.KeyGroupInput{
+		Name: body.Name, Description: body.Description, ImageMode: body.ImageMode,
+		Models: body.Models, Plan: body.Plan, Route: body.Route, Enabled: body.Enabled,
+	})
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	items, err := h.service.ListGroups(c.Request.Context())
+	writeResult(c, gin.H{"item": item, "items": items}, err)
+}
+
+func (h *AuthHandler) updateGroup(c *gin.Context) {
+	var body KeyGroupRequest
+	if err := c.ShouldBindJSON(&body); err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("参数格式不正确"))
+		return
+	}
+	item, err := h.service.UpdateGroup(c.Request.Context(), c.Param("groupID"), service.KeyGroupInput{
+		Name: body.Name, Description: body.Description, ImageMode: body.ImageMode,
+		Models: body.Models, Plan: body.Plan, Route: body.Route, Enabled: body.Enabled,
+	})
+	if errors.Is(err, repository.ErrNotFound) {
+		writeError(c, http.StatusNotFound, errors.New("该分组不存在"))
+		return
+	}
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	items, err := h.service.ListGroups(c.Request.Context())
+	writeResult(c, gin.H{"item": item, "items": items}, err)
+}
+
+func (h *AuthHandler) deleteGroup(c *gin.Context) {
+	err := h.service.DeleteGroup(c.Request.Context(), c.Param("groupID"))
+	if errors.Is(err, repository.ErrNotFound) {
+		writeError(c, http.StatusNotFound, errors.New("该分组不存在"))
+		return
+	}
+	items, listErr := h.service.ListGroups(c.Request.Context())
+	if err == nil {
+		err = listErr
+	}
+	writeResult(c, gin.H{"items": items}, err)
+}
+
+func toAPIKeyResponse(item repository.APIKey, groups map[string]repository.KeyGroup) APIKeyResponse {
 	tier := item.Tier
 	if tier == "" {
 		tier = "free"
 	}
+	groupName, imageMode := "", "native"
+	if item.GroupID != "" {
+		if g, ok := groups[item.GroupID]; ok {
+			groupName = g.Name
+			imageMode = service.NormalizeGroupImageMode(g.ImageMode)
+		}
+	}
 	return APIKeyResponse{
 		ID: item.ID, Name: item.Name, Role: item.Role, Key: item.Key,
 		AccountTier: tier, Plan: strings.Split(item.Plan, ","), Route: strings.Split(item.Route, ","),
+		GroupID: item.GroupID, GroupName: groupName, ImageMode: imageMode,
 		Enabled: item.Enabled, CreatedAt: item.CreatedAt, LastUsedAt: item.LastUsedAt,
 		Quotas: service.KeyQuotaSnapshot(item),
 	}
 }
 
-func toAPIKeyResponses(items []repository.APIKey) []APIKeyResponse {
+func toAPIKeyResponses(items []repository.APIKey, groups map[string]repository.KeyGroup) []APIKeyResponse {
 	result := make([]APIKeyResponse, 0, len(items))
 	for _, item := range items {
-		result = append(result, toAPIKeyResponse(item))
+		result = append(result, toAPIKeyResponse(item, groups))
 	}
 	return result
 }
@@ -172,6 +251,9 @@ type APIKeyResponse struct {
 	AccountTier string                `json:"account_tier"`
 	Plan        []string              `json:"plan"`
 	Route       []string              `json:"route"`
+	GroupID     string                `json:"group_id"`
+	GroupName   string                `json:"group_name"`
+	ImageMode   string                `json:"image_mode"`
 	Enabled     bool                  `json:"enabled"`
 	CreatedAt   time.Time             `json:"created_at"`
 	LastUsedAt  *time.Time            `json:"last_used_at"`
@@ -183,6 +265,7 @@ type CreateAPIKeyRequest struct {
 	AccountTier string   `json:"account_tier"`
 	Plan        []string `json:"plan" binding:"omitempty,dive,oneof=free plus team pro"`
 	Route       []string `json:"route" binding:"omitempty,dive,oneof=web codex"`
+	GroupID     string   `json:"group_id"`
 	service.QuotaInput
 }
 type UpdateAPIKeyRequest struct {
@@ -192,5 +275,15 @@ type UpdateAPIKeyRequest struct {
 	AccountTier *string  `json:"account_tier"`
 	Plan        []string `json:"plan" binding:"omitempty,dive,oneof=free plus team pro"`
 	Route       []string `json:"route" binding:"omitempty,dive,oneof=web codex"`
+	GroupID     *string  `json:"group_id"`
 	service.QuotaInput
+}
+type KeyGroupRequest struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	ImageMode   string   `json:"image_mode"`
+	Models      []string `json:"models"`
+	Plan        []string `json:"plan" binding:"omitempty,dive,oneof=free plus team pro"`
+	Route       []string `json:"route" binding:"omitempty,dive,oneof=web codex"`
+	Enabled     *bool    `json:"enabled"`
 }

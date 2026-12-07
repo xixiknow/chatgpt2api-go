@@ -22,19 +22,28 @@ func (h *CatalogHandler) RegisterRoutes(router *gin.RouterGroup) { router.GET("/
 
 func (h *CatalogHandler) list(c *gin.Context) {
 	refresh, _ := strconv.ParseBool(c.Query("refresh"))
-	ids, err := h.service.List(c.Request.Context(), refresh)
+	items, err := h.service.ListForIdentity(c.Request.Context(), identity(c), refresh)
 	if err != nil {
 		writeError(c, http.StatusBadGateway, err)
 		return
 	}
-	data := make([]gin.H, 0, len(ids))
-	for _, id := range ids {
-		item := gin.H{"id": id, "object": "model", "created": 0, "owned_by": "chatgpt2api", "permission": []any{}, "root": id, "parent": nil}
-		if spec, ok := service.ParseImageModelSpec(h.config.ImageModelName, id, ""); ok {
-			item["type"] = "image"
-			item["mode"] = spec.Mode
-			item["resolution"] = spec.Resolution
-			item["require_premium"] = spec.RequirePremium
+	data := make([]gin.H, 0, len(items))
+	for _, m := range items {
+		item := gin.H{
+			"id":            m.ID,
+			"object":        "model",
+			"created":       m.Created,
+			"owned_by":      "openai",
+			"permission":    []any{},
+			"root":          m.ID,
+			"parent":        nil,
+			"type":          "image",
+			"mode":          "standard",
+			"resolution":    "1k",
+			"require_codex": m.RequiresCodex,
+		}
+		if m.DisplayName != "" {
+			item["display_name"] = m.DisplayName
 		}
 		data = append(data, item)
 	}

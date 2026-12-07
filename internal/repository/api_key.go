@@ -16,6 +16,7 @@ type APIKey struct {
 	Tier       string    `gorm:"type:varchar(16);not null;default:free"`
 	Plan       string    `gorm:"type:varchar(32);not null;default:free"`
 	Route      string    `gorm:"type:varchar(32);not null;default:web"`
+	GroupID    string    `gorm:"type:varchar(32);not null;default:'';index"`
 	Enabled    bool      `gorm:"not null"`
 	CreatedAt  time.Time `gorm:"not null"`
 	LastUsedAt *time.Time
@@ -113,7 +114,7 @@ func (r *Repository) SaveAPIKey(ctx context.Context, item APIKey) error {
 		}
 		return tx.Model(&APIKey{}).Where("id = ?", orig.ID).Updates(map[string]any{
 			"name": orig.Name, "role": orig.Role, "key": orig.Key, "tier": orig.Tier,
-			"plan": orig.Plan, "route": orig.Route, "enabled": orig.Enabled,
+			"plan": orig.Plan, "route": orig.Route, "group_id": orig.GroupID, "enabled": orig.Enabled,
 			"created_at": orig.CreatedAt, "last_used_at": orig.LastUsedAt,
 			"image_daily_quota": orig.ImageDailyQuota, "image_daily_used": orig.ImageDailyUsed, "image_daily_unlimited": orig.ImageDailyUnlimited,
 			"image_monthly_quota": orig.ImageMonthlyQuota, "image_monthly_used": orig.ImageMonthlyUsed, "image_monthly_unlimited": orig.ImageMonthlyUnlimited,

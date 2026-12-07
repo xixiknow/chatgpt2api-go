@@ -61,6 +61,8 @@ type ImageRequest struct {
 	OwnerID        string
 	IsEdit         bool
 	ResponseFormat string
+	OutputFormat   string
+	Background     string
 	BaseURL        string
 	Stream         bool
 	HistoryID      *int64
@@ -393,14 +395,24 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, spe
 		for _, image := range request.Images {
 			encoded = append(encoded, base64.StdEncoding.EncodeToString(image))
 		}
+		codexImageModel := defaultString(spec.UpstreamModel, s.config.Image.CodexImageModel)
 		targetSize := defaultString(request.Size, "2048x2048")
 		if spec.Mode == "native" {
 			targetSize = CodexSizeForRequest(spec, request.Size)
 		} else if spec.Mode == "upscale" {
 			targetSize = CodexSizeForRequest(ImageModelSpec{Resolution: "1k"}, request.Size)
+		} else if chatgpt.UsesCodexDirectImages(codexImageModel) {
+			if strings.TrimSpace(request.Size) == "" {
+				targetSize = ""
+			} else {
+				targetSize = CodexSizeForRequest(spec, request.Size)
+			}
 		}
-		callLog.Add("请求 Codex 图片生成", map[string]any{"position": index, "size": targetSize, "resolution": spec.Resolution})
-		data, err = chatgpt.NewCodexAPI(token, chatgpt.CodexBaseURL, account.Proxy, s.proxy).WithAccountID(account.AccountID).StartImageGen(ctx, request.Prompt, s.config.Image.CodexModel, s.config.Image.CodexImageModel, encoded, targetSize, defaultString(request.Quality, "auto"))
+		callLog.Add("请求 Codex 图片生成", map[string]any{"position": index, "model": codexImageModel, "size": targetSize, "resolution": spec.Resolution, "mode": spec.Mode})
+		data, err = chatgpt.NewCodexAPI(token, chatgpt.CodexBaseURL, account.Proxy, s.proxy).WithAccountID(account.AccountID).StartImageGen(
+			ctx, request.Prompt, s.config.Image.CodexModel, codexImageModel, encoded, targetSize, defaultString(request.Quality, "auto"),
+			chatgpt.CodexImageOptions{OutputFormat: request.OutputFormat, Background: request.Background},
+		)
 		if err == nil {
 			callLog.Add("Codex 图片生成完成", map[string]any{"position": index})
 		}
@@ -521,14 +533,33 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, spe
 }
 
 func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *CallLog) ([]ImageResult, error) {
-	if request.Model == "" || request.Model == "auto" {
-		request.Model = s.config.ImageModelName
+	var ident Identity
+	if callLog != nil {
+		ident = callLog.identity
 	}
-	spec, ok := ParseImageModelSpec(s.config.ImageModelName, request.Model, request.Resolution)
+	if request.Model == "" || request.Model == "auto" {
+		if s.catalog != nil {
+			if items, err := s.catalog.ListForIdentity(ctx, ident, false); err == nil && len(items) > 0 {
+				request.Model = items[0].ID
+			}
+		}
+		if request.Model == "" || request.Model == "auto" {
+			request.Model = s.config.ImageModelName
+		}
+	}
+	spec, ok := ResolveGroupImageSpec(s.config.ImageModelName, request.Model, request.Resolution, request.Size, ident.ImageMode)
 	if !ok {
 		err := newImageError(fmt.Errorf("unsupported image model, supported models: %s", s.supportedImageModelList()))
 		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
 		return nil, err
+	}
+	if s.catalog != nil && !s.catalog.IsModelAllowed(ctx, ident, request.Model) {
+		imageErr := &ImageError{
+			Err:    fmt.Errorf("模型 %q 未开放，请在「设置 → 模型配置」或分组设置中启用", request.Model),
+			Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "model_not_enabled",
+		}
+		callLog.Save("模型未开放", "failed", map[string]any{"error": imageErr.Error()})
+		return nil, imageErr
 	}
 	if callLog != nil {
 		if err := s.ValidateImageAccess(callLog.identity, spec.ModelID); err != nil {
@@ -599,6 +630,11 @@ func (s *AIService) IsImageModel(model string) bool {
 }
 
 func (s *AIService) supportedImageModelList() string {
+	if s.catalog != nil {
+		if ids, err := s.catalog.List(context.Background(), false); err == nil && len(ids) > 0 {
+			return strings.Join(ids, ", ")
+		}
+	}
 	specs := ImageModelIDs(s.config.ImageModelName)
 	names := make([]string, 0, len(specs))
 	for _, sp := range specs {

@@ -13,8 +13,25 @@ global_system_prompt: ""
 # 网页对话请求上游时使用的模型，auto 由上游自动选择
 default_upstream_model_name: auto
 
-# 对外提供的生图模型名称，留空使用 gpt-image-2.6
-image_model_name: gpt-image-2.6
+# 默认生图模型名称（请求未传 model 时使用），留空使用 gpt-image-2.6-sunburst
+image_model_name: gpt-image-2.6-sunburst
+
+# 开源图片模型库同步与对外开放配置（参考 sub2api-terra / LiteLLM 目录）
+model_catalog:
+  # 远程模型目录 JSON 地址（留空禁用远程拉取，仅用本地缓存/内置清单）
+  remote_url: https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.json
+  # 远程 SHA256 校验文件地址（哈希未变时跳过下载）
+  hash_url: https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.sha256
+  # 自动增量同步间隔（分钟），0 表示仅启动和手动同步
+  sync_interval_minutes: 60
+  # 是否包含带日期后缀的快照模型（如 -2026-09-08）
+  include_dated: false
+  # 严格白名单：开启后调用未勾选开放的模型将返回 400 model_not_enabled
+  strict_allowlist: true
+  # 由后台「设置 → 模型配置」保存后置为 true
+  configured: false
+  # 全局开放的标准图片模型列表（未配置时默认开放 2.6-sunburst / 2.6-flare / 2.5-sunburst / 2.5-flare / 2）
+  enabled_models: []
 
 # 模型默认思维强度（auto/low/medium/high/standard/extended/xhigh/max/ultra，取决于账号与模型）
 default_thinking_effort: auto
@@ -81,8 +98,8 @@ image:
   account_retries: 2
   # Codex 线路生图使用的模型
   codex_model: gpt-6-luna
-  # Codex 线路画图工具使用的模型
-  codex_image_model: gpt-image-2.6
+  # Codex 线路画图工具默认模型（当请求模型未指定具体子型号时使用）
+  codex_image_model: gpt-image-2.6-sunburst
   # 图片本地剩余容量不足下的阈值（MB）
   min_free_mb: 500
   # 图片存储配置

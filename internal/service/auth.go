@@ -19,12 +19,16 @@ import (
 var ErrUnauthorized = errors.New("密钥无效或已失效，请重新登录")
 
 type Identity struct {
-	ID     string
-	Name   string
-	Role   string
-	Tier   string
-	Plans  []string
-	Routes []string
+	ID            string
+	Name          string
+	Role          string
+	Tier          string
+	Plans         []string
+	Routes        []string
+	GroupID       string
+	GroupName     string
+	ImageMode     string
+	AllowedModels []string
 }
 
 type QuotaBucket struct {
@@ -67,12 +71,13 @@ type QuotaInput struct {
 }
 
 type CreateKeyInput struct {
-	Name  string
-	Key   string
-	Tier  string
-	Plan  []string
-	Route []string
-	Quota QuotaInput
+	Name    string
+	Key     string
+	Tier    string
+	Plan    []string
+	Route   []string
+	GroupID string
+	Quota   QuotaInput
 }
 
 type UpdateKeyInput struct {
@@ -82,7 +87,32 @@ type UpdateKeyInput struct {
 	Tier    *string
 	Plan    []string
 	Route   []string
+	GroupID *string
 	Quota   QuotaInput
+}
+
+type KeyGroupInput struct {
+	Name        string
+	Description string
+	ImageMode   string
+	Models      []string
+	Plan        []string
+	Route       []string
+	Enabled     *bool
+}
+
+type KeyGroupView struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	ImageMode   string    `json:"image_mode"`
+	Models      []string  `json:"models"`
+	Plan        []string  `json:"plan"`
+	Route       []string  `json:"route"`
+	Enabled     bool      `json:"enabled"`
+	KeyCount    int64     `json:"key_count"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 type AuthService struct {
@@ -146,7 +176,29 @@ func (s *AuthService) Authenticate(ctx context.Context, authorization string, to
 		}
 	}
 	tier := normalizeTier(item.Tier)
-	return Identity{ID: item.ID, Name: item.Name, Role: item.Role, Tier: tier, Plans: splitNonEmpty(item.Plan), Routes: splitNonEmpty(item.Route)}, nil
+	ident := Identity{
+		ID: item.ID, Name: item.Name, Role: item.Role, Tier: tier,
+		Plans: splitNonEmpty(item.Plan), Routes: splitNonEmpty(item.Route),
+		GroupID: strings.TrimSpace(item.GroupID), ImageMode: "native",
+	}
+	if ident.GroupID != "" {
+		group, gErr := s.repo.KeyGroupByID(ctx, ident.GroupID)
+		if gErr == nil {
+			if !group.Enabled {
+				return Identity{}, ErrUnauthorized
+			}
+			ident.GroupName = group.Name
+			ident.ImageMode = NormalizeGroupImageMode(group.ImageMode)
+			ident.AllowedModels = splitNonEmpty(group.Models)
+			if gPlans := splitNonEmpty(group.Plan); len(gPlans) > 0 {
+				ident.Plans = gPlans
+			}
+			if gRoutes := splitNonEmpty(group.Route); len(gRoutes) > 0 {
+				ident.Routes = gRoutes
+			}
+		}
+	}
+	return ident, nil
 }
 
 func (s *AuthService) Me(ctx context.Context, id Identity) (map[string]any, error) {
@@ -176,6 +228,7 @@ func (s *AuthService) Me(ctx context.Context, id Identity) (map[string]any, erro
 		"id": item.ID, "subject_id": item.ID, "name": item.Name, "role": item.Role,
 		"account_tier": tier, "can_use_paid_image_accounts": isPremium, "can_use_high_resolution": isPremium,
 		"plan": splitNonEmpty(item.Plan), "route": splitNonEmpty(item.Route),
+		"group_id": id.GroupID, "group_name": id.GroupName, "image_mode": id.ImageMode, "allowed_models": id.AllowedModels,
 		"quotas": KeyQuotaSnapshot(item),
 	}, nil
 }
@@ -300,11 +353,17 @@ func (s *AuthService) CreateFull(ctx context.Context, in CreateKeyInput) (reposi
 	if len(route) == 0 {
 		route = []string{"web"}
 	}
+	groupID := strings.TrimSpace(in.GroupID)
+	if groupID != "" {
+		if _, err := s.repo.KeyGroupByID(ctx, groupID); err != nil {
+			return repository.APIKey{}, errors.New("所选分组不存在")
+		}
+	}
 	now := time.Now()
 	item := repository.APIKey{
 		ID: strings.ReplaceAll(uuid.NewString(), "-", ""), Name: name, Role: "user", Key: key,
 		Tier: normalizeTier(in.Tier), Plan: strings.Join(plan, ","), Route: strings.Join(route, ","),
-		Enabled: true, CreatedAt: now.UTC(),
+		GroupID: groupID, Enabled: true, CreatedAt: now.UTC(),
 		ImageDailyUnlimited: true, ImageMonthlyUnlimited: true, ImageTotalUnlimited: true,
 		ChatDailyUnlimited: true, ChatMonthlyUnlimited: true, ChatTotalUnlimited: true,
 		QuotaDay: now.Format("2006-01-02"), QuotaMonth: now.Format("2006-01"),
@@ -362,6 +421,15 @@ func (s *AuthService) UpdateFull(ctx context.Context, id string, in UpdateKeyInp
 	}
 	if len(in.Route) > 0 {
 		item.Route = strings.Join(in.Route, ",")
+	}
+	if in.GroupID != nil {
+		gid := strings.TrimSpace(*in.GroupID)
+		if gid != "" {
+			if _, err := s.repo.KeyGroupByID(ctx, gid); err != nil {
+				return repository.APIKey{}, errors.New("所选分组不存在")
+			}
+		}
+		item.GroupID = gid
 	}
 	applyQuotaInput(&item, in.Quota)
 	if err := validateQuotaHierarchy(item); err != nil {
@@ -556,4 +624,172 @@ func splitNonEmpty(raw string) []string {
 		}
 	}
 	return out
+}
+
+func joinUniqueTrimmed(items []string) string {
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		v := strings.TrimSpace(raw)
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return strings.Join(out, ",")
+}
+
+func toKeyGroupView(g repository.KeyGroup, keyCount int64) KeyGroupView {
+	models := splitNonEmpty(g.Models)
+	if models == nil {
+		models = []string{}
+	}
+	plans := splitNonEmpty(g.Plan)
+	if plans == nil {
+		plans = []string{}
+	}
+	routes := splitNonEmpty(g.Route)
+	if routes == nil {
+		routes = []string{}
+	}
+	return KeyGroupView{
+		ID:          g.ID,
+		Name:        g.Name,
+		Description: g.Description,
+		ImageMode:   NormalizeGroupImageMode(g.ImageMode),
+		Models:      models,
+		Plan:        plans,
+		Route:       routes,
+		Enabled:     g.Enabled,
+		KeyCount:    keyCount,
+		CreatedAt:   g.CreatedAt,
+		UpdatedAt:   g.UpdatedAt,
+	}
+}
+
+func (s *AuthService) GroupsMap(ctx context.Context) (map[string]repository.KeyGroup, error) {
+	items, err := s.repo.KeyGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string]repository.KeyGroup, len(items))
+	for _, g := range items {
+		result[g.ID] = g
+	}
+	return result, nil
+}
+
+func (s *AuthService) ListGroups(ctx context.Context) ([]KeyGroupView, error) {
+	items, err := s.repo.KeyGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	counts, err := s.repo.KeyCountsByGroup(ctx)
+	if err != nil {
+		counts = map[string]int64{}
+	}
+	result := make([]KeyGroupView, 0, len(items))
+	for _, g := range items {
+		result = append(result, toKeyGroupView(g, counts[g.ID]))
+	}
+	return result, nil
+}
+
+func (s *AuthService) CreateGroup(ctx context.Context, in KeyGroupInput) (KeyGroupView, error) {
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		return KeyGroupView{}, errors.New("请输入分组名称")
+	}
+	exists, err := s.repo.KeyGroupNameExists(ctx, name, "")
+	if err != nil {
+		return KeyGroupView{}, err
+	}
+	if exists {
+		return KeyGroupView{}, errors.New("该分组名称已存在")
+	}
+	if !IsValidGroupImageMode(in.ImageMode) {
+		return KeyGroupView{}, fmt.Errorf("不支持的出图模式：%s", in.ImageMode)
+	}
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+	now := time.Now().UTC()
+	group := repository.KeyGroup{
+		ID:          strings.ReplaceAll(uuid.NewString(), "-", ""),
+		Name:        name,
+		Description: strings.TrimSpace(in.Description),
+		ImageMode:   NormalizeGroupImageMode(in.ImageMode),
+		Models:      joinUniqueTrimmed(in.Models),
+		Plan:        joinUniqueTrimmed(in.Plan),
+		Route:       joinUniqueTrimmed(in.Route),
+		Enabled:     enabled,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := s.repo.SaveKeyGroup(ctx, group); err != nil {
+		return KeyGroupView{}, err
+	}
+	s.clearKeys()
+	return toKeyGroupView(group, 0), nil
+}
+
+func (s *AuthService) UpdateGroup(ctx context.Context, id string, in KeyGroupInput) (KeyGroupView, error) {
+	group, err := s.repo.KeyGroupByID(ctx, id)
+	if err != nil {
+		return KeyGroupView{}, err
+	}
+	toggleOnly := strings.TrimSpace(in.Name) == "" && in.ImageMode == "" && in.Description == "" && in.Models == nil && in.Plan == nil && in.Route == nil && in.Enabled != nil
+	if toggleOnly {
+		group.Enabled = *in.Enabled
+	} else {
+		if name := strings.TrimSpace(in.Name); name != "" {
+			exists, err := s.repo.KeyGroupNameExists(ctx, name, id)
+			if err != nil {
+				return KeyGroupView{}, err
+			}
+			if exists {
+				return KeyGroupView{}, errors.New("该分组名称已存在")
+			}
+			group.Name = name
+		}
+		if in.ImageMode != "" {
+			if !IsValidGroupImageMode(in.ImageMode) {
+				return KeyGroupView{}, fmt.Errorf("不支持的出图模式：%s", in.ImageMode)
+			}
+			group.ImageMode = NormalizeGroupImageMode(in.ImageMode)
+		}
+		group.Description = strings.TrimSpace(in.Description)
+		if in.Models != nil {
+			group.Models = joinUniqueTrimmed(in.Models)
+		}
+		if in.Plan != nil {
+			group.Plan = joinUniqueTrimmed(in.Plan)
+		}
+		if in.Route != nil {
+			group.Route = joinUniqueTrimmed(in.Route)
+		}
+		if in.Enabled != nil {
+			group.Enabled = *in.Enabled
+		}
+	}
+	group.UpdatedAt = time.Now().UTC()
+	if err := s.repo.SaveKeyGroup(ctx, group); err != nil {
+		return KeyGroupView{}, err
+	}
+	s.clearKeys()
+	counts, _ := s.repo.KeyCountsByGroup(ctx)
+	return toKeyGroupView(group, counts[group.ID]), nil
+}
+
+func (s *AuthService) DeleteGroup(ctx context.Context, id string) error {
+	if _, err := s.repo.KeyGroupByID(ctx, id); err != nil {
+		return err
+	}
+	if err := s.repo.DeleteKeyGroup(ctx, id); err != nil {
+		return err
+	}
+	s.clearKeys()
+	return nil
 }

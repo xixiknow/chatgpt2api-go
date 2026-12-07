@@ -738,8 +738,7 @@ Alpine.data("chat", () => {
 
     imageModelLabel(item) {
       if (!item) return "";
-      const tag = item.mode === "native" ? `原生 ${item.resolution.toUpperCase()} · Codex` : item.mode === "upscale" ? `超分 ${item.resolution.toUpperCase()}` : "标准 1K";
-      return `${item.id}（${tag}）`;
+      return item.display_name ? `${item.id}（${item.display_name}）` : item.id;
     },
 
     async loadQuota() {
@@ -786,7 +785,7 @@ Alpine.data("chat", () => {
 
     setType(type) {
       this.type = type;
-      this.model = type === "image" ? (this.imageModels[0]?.id || "gpt-image-2.6") : "auto";
+      this.model = type === "image" ? (this.imageModels[0]?.id || "gpt-image-2.6-sunburst") : "auto";
       this.webSearch = false;
       this.error = "";
       this.replyContext = null;
@@ -1758,15 +1757,28 @@ function defaultKeyQuotas(quotas) {
   return result;
 }
 
+const KEY_IMAGE_MODES = [
+  ["native", "原生直出"],
+  ["upscale_auto", "按尺寸自动超分"],
+  ["upscale_2k", "超分 2K"],
+  ["upscale_4k", "超分 4K"],
+];
+
 Alpine.data("keys", () => ({
   quotaFields: QUOTA_FIELDS,
+  imageModes: KEY_IMAGE_MODES,
+  section: "keys",
   items: [],
+  groups: [],
+  availableModels: [],
   loading: true,
   query: "",
+  groupFilter: "",
   page: 1,
   size: 20,
   reveal: { open: false, id: "", name: "", key: "", nextKey: "", busy: false },
-  form: { open: false, id: "", name: "", key: "", account_tier: "free", plan: ["free"], route: ["web"], modes: {}, quotas: defaultKeyQuotas(), error: "", saving: false },
+  form: { open: false, id: "", name: "", key: "", account_tier: "free", group_id: "", plan: ["free"], route: ["web"], modes: {}, quotas: defaultKeyQuotas(), error: "", saving: false },
+  groupForm: { open: false, id: "", name: "", description: "", image_mode: "native", models: [], plan: [], route: [], error: "", saving: false },
 
   async init() {
     await this.load();
@@ -1774,7 +1786,14 @@ Alpine.data("keys", () => ({
 
   async load() {
     try {
-      this.items = (await api("/api/auth/users")).items;
+      const [usersRes, groupsRes, modelsRes] = await Promise.all([
+        api("/api/auth/users"),
+        api("/api/auth/groups"),
+        api("/v1/models").catch(() => ({ data: [] })),
+      ]);
+      this.items = usersRes.items || [];
+      this.groups = groupsRes.items || [];
+      this.availableModels = (modelsRes.data || []).map((m) => m.id);
     } catch (error) {
       toast(error.message);
     } finally {
@@ -1782,10 +1801,42 @@ Alpine.data("keys", () => ({
     }
   },
 
+  imageModeLabel(mode) {
+    return ({ native: "原生直出", upscale_auto: "按尺寸自动超分", upscale_2k: "超分 2K", upscale_4k: "超分 4K" })[mode || "native"] || "原生直出";
+  },
+
+  imageModeTone(mode) {
+    return ({ upscale_2k: "badge-info", upscale_4k: "badge-warning", upscale_auto: "badge-success" })[mode] || "";
+  },
+
+  imageModeDesc(mode) {
+    return ({
+      native: "透传请求给上游原生出图，不触发本地超分。",
+      upscale_auto: "按请求 size 自动决定：请求 2K 级走超分 2K，请求 4K 级走超分 4K，其余原生直出。",
+      upscale_2k: "无论请求尺寸如何，出图后一律经超分引擎升至 2K。",
+      upscale_4k: "无论请求尺寸如何，出图后一律经超分引擎升至 4K。",
+    })[mode || "native"] || "";
+  },
+
+  groupPermissionText(g) {
+    const planLabel = { free: "Free", plus: "Plus", team: "Team", pro: "Pro" };
+    const routeLabel = { web: "Web", codex: "Codex" };
+    const parts = [];
+    if (g.plan?.length) parts.push(g.plan.map((v) => planLabel[v] || v).join("/"));
+    if (g.route?.length) parts.push(g.route.map((v) => routeLabel[v] || v).join("/"));
+    return parts.length ? parts.join(" · ") : "沿用密钥";
+  },
+
   get filtered() {
     const q = this.query.trim().toLowerCase();
-    if (!q) return this.items;
-    return this.items.filter((item) => (item.name || "").toLowerCase().includes(q) || (item.key || "").toLowerCase().includes(q));
+    return this.items.filter((item) => {
+      if (this.groupFilter === "__none__" && item.group_id) return false;
+      if (this.groupFilter && this.groupFilter !== "__none__" && item.group_id !== this.groupFilter) return false;
+      if (!q) return true;
+      return (item.name || "").toLowerCase().includes(q)
+        || (item.key || "").toLowerCase().includes(q)
+        || (item.group_name || "").toLowerCase().includes(q);
+    });
   },
 
   get paged() {
@@ -1817,6 +1868,7 @@ Alpine.data("keys", () => ({
       name: item?.name ?? "",
       key: item?.key ?? "",
       account_tier: item?.account_tier || "free",
+      group_id: item?.group_id ?? "",
       plan: item?.plan?.length ? [...item.plan] : ["free"],
       route: item?.route?.length ? [...item.route] : ["web"],
       modes,
@@ -1824,6 +1876,63 @@ Alpine.data("keys", () => ({
       error: "",
       saving: false,
     };
+  },
+
+  openGroupForm(g) {
+    this.groupForm = {
+      open: true,
+      id: g?.id ?? "",
+      name: g?.name ?? "",
+      description: g?.description ?? "",
+      image_mode: g?.image_mode || "native",
+      models: g?.models?.length ? [...g.models] : [],
+      plan: g?.plan?.length ? [...g.plan] : [],
+      route: g?.route?.length ? [...g.route] : [],
+      error: "",
+      saving: false,
+    };
+  },
+
+  async saveGroup() {
+    this.groupForm.saving = true;
+    this.groupForm.error = "";
+    try {
+      const body = {
+        name: this.groupForm.name,
+        description: this.groupForm.description,
+        image_mode: this.groupForm.image_mode,
+        models: this.groupForm.models || [],
+        plan: this.groupForm.plan || [],
+        route: this.groupForm.route || [],
+      };
+      const res = await api(this.groupForm.id ? `/api/auth/groups/${this.groupForm.id}` : "/api/auth/groups", { method: "POST", body });
+      this.groups = res.items || [];
+      this.items = (await api("/api/auth/users")).items || [];
+      this.groupForm.open = false;
+    } catch (error) {
+      this.groupForm.error = error.message;
+    } finally {
+      this.groupForm.saving = false;
+    }
+  },
+
+  async toggleGroup(g, enabled) {
+    try {
+      this.groups = (await api(`/api/auth/groups/${g.id}`, { method: "POST", body: { enabled } })).items || [];
+    } catch (error) {
+      toast(error.message);
+      await this.load();
+    }
+  },
+
+  async removeGroup(g) {
+    if (!await confirmDialog({ title: "删除分组", text: `删除「${g.name}」后，已绑定该分组的密钥将自动解绑并恢复为原生直出。`, ok: "删除" })) return;
+    try {
+      this.groups = (await api(`/api/auth/groups/${g.id}`, { method: "DELETE" })).items || [];
+      this.items = (await api("/api/auth/users")).items || [];
+    } catch (error) {
+      toast(error.message);
+    }
   },
 
   async openReveal(item) {
@@ -1857,6 +1966,7 @@ Alpine.data("keys", () => ({
       const body = {
         name: this.form.name,
         account_tier: this.form.account_tier,
+        group_id: this.form.group_id || "",
         plan: this.form.plan,
         route: this.form.route,
       };
@@ -1868,6 +1978,7 @@ Alpine.data("keys", () => ({
         if (this.form.id && row.reset) body[`reset_${key}_used`] = true;
       }
       this.items = (await api(this.form.id ? `/api/auth/users/${this.form.id}` : "/api/auth/users", { method: "POST", body })).items;
+      this.groups = (await api("/api/auth/groups")).items || [];
       this.form.open = false;
     } catch (error) {
       this.form.error = error.message;
@@ -1889,6 +2000,7 @@ Alpine.data("keys", () => ({
     if (!await confirmDialog({ title: "删除密钥", text: `删除「${item.name || item.key}」后，使用它的调用会立即失效。`, ok: "删除" })) return;
     try {
       this.items = (await api(`/api/auth/users/${item.id}`, { method: "DELETE" })).items;
+      this.groups = (await api("/api/auth/groups")).items || [];
     } catch (error) {
       toast(error.message);
     }
@@ -2261,6 +2373,7 @@ Alpine.data("logs", () => {
 /* ---------- 页面：settings ---------- */
 const SETTING_TABS = [
   { key: "global", label: "全局设置", fields: ["image_model_name", "default_upstream_model_name", "default_thinking_effort", "image_codex_model", "image_codex_image_model", "global_system_prompt"] },
+  { key: "models", label: "模型配置", fields: ["model_catalog"] },
   { key: "account", label: "账号维护", fields: ["refresh_account_interval_minute", "auto_remove_invalid_accounts", "auto_remove_rate_limited_accounts"] },
   { key: "image", label: "图片生成", fields: ["base_url", "image_retention_days", "cleanup_protect_gallery", "cleanup_protect_user_images", "image_poll_timeout_secs", "image_account_concurrency", "image_account_retries", "remove_conversation_after_result"] },
   { key: "upscale", label: "图片超分", fields: ["image_upscale"] },
@@ -2271,6 +2384,14 @@ const SETTING_TABS = [
   { key: "clearance", label: "FlareSolverr", fields: ["proxy_runtime"] },
 ];
 
+const RECOMMENDED_IMAGE_MODELS = [
+  "gpt-image-2.6-sunburst",
+  "gpt-image-2.6-flare",
+  "gpt-image-2.5-sunburst",
+  "gpt-image-2.5-flare",
+  "gpt-image-2",
+];
+
 Alpine.data("settings", () => ({
   tabs: SETTING_TABS,
   tab: "global",
@@ -2279,6 +2400,7 @@ Alpine.data("settings", () => ({
   busy: "",
   targetUrl: "https://chatgpt.com",
   sensitiveText: "",
+  modelCatalog: null,
   backups: [],
   backupState: null,
   backupDetail: null,
@@ -2304,12 +2426,26 @@ Alpine.data("settings", () => ({
     this.load();
     this.$watch("tab", (next) => {
       if (next === "backup" && !this.backups.length) this.loadBackups();
+      if (next === "models" && !this.modelCatalog) this.loadModelCatalog();
     });
   },
 
   async load() {
     try {
       const { config } = await api("/api/settings");
+      config.model_catalog = {
+        remote_url: "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.json",
+        hash_url: "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.sha256",
+        sync_interval_minutes: 60,
+        include_dated: false,
+        strict_allowlist: true,
+        configured: false,
+        enabled_models: [],
+        ...(config.model_catalog || {}),
+      };
+      if (!config.model_catalog.configured && !(config.model_catalog.enabled_models || []).length) {
+        config.model_catalog.enabled_models = [...RECOMMENDED_IMAGE_MODELS];
+      }
       config.image_upscale = { engine: "auto", fallback_builtin: true, timeout_secs: 120, cli_model: "realesrgan-x4plus", builtin_sharpen: 0.65, ...(config.image_upscale || {}) };
       config.security = { sensitive_words: [], ai_review: { enabled: false, base_url: "", model: "", prompt: "" }, ...(config.security || {}) };
       config.security.ai_review = { enabled: false, base_url: "", model: "", prompt: "", ...(config.security.ai_review || {}) };
@@ -2363,6 +2499,54 @@ Alpine.data("settings", () => ({
         this.saved[key] = JSON.parse(JSON.stringify(config[key]));
       }
     });
+    if (fields.includes("model_catalog")) {
+      await this.loadModelCatalog();
+    }
+  },
+
+  async loadModelCatalog() {
+    try {
+      const catalog = await api("/api/models/catalog");
+      this.modelCatalog = catalog;
+    } catch (error) {
+      toast(error.message);
+    }
+  },
+
+  syncModels() {
+    this.run("sync-models", async () => {
+      if (this.isDirty("models")) await this.save();
+      const catalog = await api("/api/models/catalog/sync", { method: "POST", body: {} });
+      this.modelCatalog = catalog;
+      if (catalog.last_error) {
+        toast(`同步失败：${catalog.last_error}`);
+      } else {
+        toast(`已同步 ${(catalog.models || []).length} 个图片模型`, "success");
+      }
+    });
+  },
+
+  isModelEnabled(id) {
+    return (this.config?.model_catalog?.enabled_models || []).includes(id);
+  },
+
+  toggleEnabledModel(id, checked) {
+    const current = [...(this.config.model_catalog.enabled_models || [])];
+    const next = checked ? [...new Set([...current, id])] : current.filter((item) => item !== id);
+    this.config.model_catalog.enabled_models = next;
+  },
+
+  selectAllModels() {
+    this.config.model_catalog.enabled_models = (this.modelCatalog?.models || []).map((m) => m.id);
+  },
+
+  selectRecommendedModels() {
+    const known = new Set((this.modelCatalog?.models || []).map((m) => m.id));
+    this.config.model_catalog.enabled_models = RECOMMENDED_IMAGE_MODELS.filter((id) => !known.size || known.has(id));
+  },
+
+  clearSelectedModels() {
+    this.config.model_catalog.enabled_models = [];
   },
 
   testUpscale() {

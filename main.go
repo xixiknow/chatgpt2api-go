@@ -56,6 +56,7 @@ func main() {
 	authHandler := handler.NewAuthHandler(authService, cfg.Version)
 	systemHandler := handler.NewSystemHandler(cfg, proxyService)
 	systemHandler.SetUpscaler(upscaleService)
+	systemHandler.SetCatalog(catalogService)
 	imageHandler := handler.NewImageHandler(imageService)
 	taskHandler := handler.NewTaskHandler(taskService)
 	galleryHandler := handler.NewGalleryHandler(galleryService)
@@ -110,6 +111,7 @@ func main() {
 	scheduler := service.NewScheduler(accountService, imageService, taskService, logService, cfg)
 	scheduler.Run(ctx)
 	backupService.StartScheduler(ctx)
+	catalogService.StartScheduler(ctx)
 
 	server := &http.Server{Addr: net.JoinHostPort(cfg.Bind, cfg.Port), Handler: engine, ReadHeaderTimeout: 10 * time.Second}
 	go func() {

@@ -9,43 +9,170 @@ import (
 
 // ImageModelSpec describes how an image model ID maps to upstream generation and optional super-resolution.
 //
-// Canonical model IDs derived from base (e.g. "gpt-image-2.6"):
-//   - "<base>"               : standard 1K generation (Web or Codex)
-//   - "<base>-2k"            : native 2K via Codex high-res route (STRICT: never silently downgrades to 1K)
-//   - "<base>-4k"            : native 4K via Codex high-res route (STRICT: never silently downgrades to 1K)
-//   - "<base>-2k-upscale"    : standard 1K generation followed by configured Super-Resolution engine to 2K
-//   - "<base>-4k-upscale"    : standard 1K generation followed by configured Super-Resolution engine to 4K
+// Supported image models include:
+//   - Standard OpenAI / Codex GPT Image family (aligned with sub2api-terra):
+//     gpt-image-1, gpt-image-1.5, gpt-image-2,
+//     gpt-image-2.5-flare, gpt-image-2.5-sunburst,
+//     gpt-image-2.6-flare, gpt-image-2.6-sunburst
+//   - Canonical resolution/upscale variants derived from configured base (e.g. "gpt-image-2.6"):
+//     "<base>", "<base>-2k", "<base>-4k", "<base>-2k-upscale", "<base>-4k-upscale"
 //
 // Optional plan/route prefixes are also accepted: "codex-<id>", "plus-<id>", "team-<id>", "pro-<id>".
 type ImageModelSpec struct {
-	ModelID         string
-	BaseModel       string
-	Mode            string // "standard" | "native" | "upscale"
-	Resolution      string // "1k" | "2k" | "4k"
-	RequireCodex    bool
-	PinnedPlan      string // "" | "plus" | "team" | "pro"
-	AllowDowngrade  bool
-	RequirePremium  bool
+	ModelID        string
+	BaseModel      string
+	UpstreamModel  string // concrete upstream image model ID when explicitly requested (e.g. "gpt-image-2.6-sunburst")
+	DisplayName    string
+	Created        int64
+	Mode           string // "standard" | "native" | "upscale"
+	Resolution     string // "1k" | "2k" | "4k"
+	RequireCodex   bool
+	PinnedPlan     string // "" | "plus" | "team" | "pro"
+	AllowDowngrade bool
+	RequirePremium bool
 }
 
-// ImageModelIDs returns the canonical image model IDs exposed in /v1/models.
-func ImageModelIDs(base string) []ImageModelSpec {
-	if base == "" {
-		base = "gpt-image-2.6"
-	}
+// IsGPTImageGenerationModel identifies the GPT native image-generation model family (aligned with sub2api-terra).
+func IsGPTImageGenerationModel(model string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "gpt-image-")
+}
+
+// DefaultImageModels returns the built-in OpenAI/Codex GPT Image models aligned with sub2api-terra.
+func DefaultImageModels() []ImageModelSpec {
 	return []ImageModelSpec{
-		{ModelID: base, BaseModel: base, Mode: "standard", Resolution: "1k", AllowDowngrade: true},
-		{ModelID: base + "-2k", BaseModel: base, Mode: "native", Resolution: "2k", RequireCodex: true, AllowDowngrade: false, RequirePremium: true},
-		{ModelID: base + "-4k", BaseModel: base, Mode: "native", Resolution: "4k", RequireCodex: true, AllowDowngrade: false, RequirePremium: true},
-		{ModelID: base + "-2k-upscale", BaseModel: base, Mode: "upscale", Resolution: "2k", AllowDowngrade: false},
-		{ModelID: base + "-4k-upscale", BaseModel: base, Mode: "upscale", Resolution: "4k", AllowDowngrade: false},
+		{ModelID: "gpt-image-1", BaseModel: "gpt-image-1", UpstreamModel: "gpt-image-1", DisplayName: "GPT Image 1", Created: 1733875200, Mode: "standard", Resolution: "1k", AllowDowngrade: true},
+		{ModelID: "gpt-image-1.5", BaseModel: "gpt-image-1.5", UpstreamModel: "gpt-image-1.5", DisplayName: "GPT Image 1.5", Created: 1735689600, Mode: "standard", Resolution: "1k", AllowDowngrade: true},
+		{ModelID: "gpt-image-2", BaseModel: "gpt-image-2", UpstreamModel: "gpt-image-2", DisplayName: "GPT Image 2", Created: 1738368000, Mode: "standard", Resolution: "1k", AllowDowngrade: true},
+		{ModelID: "gpt-image-2.5-flare", BaseModel: "gpt-image-2.5-flare", UpstreamModel: "gpt-image-2.5-flare", DisplayName: "GPT Image 2.5 Flare", Created: 1788825600, Mode: "standard", Resolution: "1k", RequireCodex: true, AllowDowngrade: false},
+		{ModelID: "gpt-image-2.5-sunburst", BaseModel: "gpt-image-2.5-sunburst", UpstreamModel: "gpt-image-2.5-sunburst", DisplayName: "GPT Image 2.5 Sunburst", Created: 1788825600, Mode: "standard", Resolution: "1k", RequireCodex: true, AllowDowngrade: false},
+		{ModelID: "gpt-image-2.6-flare", BaseModel: "gpt-image-2.6-flare", UpstreamModel: "gpt-image-2.6-flare", DisplayName: "GPT Image 2.6 Flare", Created: 1793750400, Mode: "standard", Resolution: "1k", RequireCodex: true, AllowDowngrade: false},
+		{ModelID: "gpt-image-2.6-sunburst", BaseModel: "gpt-image-2.6-sunburst", UpstreamModel: "gpt-image-2.6-sunburst", DisplayName: "GPT Image 2.6 Sunburst", Created: 1793750400, Mode: "standard", Resolution: "1k", RequireCodex: true, AllowDowngrade: false},
 	}
+}
+
+func defaultImageModelByID(id string) (ImageModelSpec, bool) {
+	lower := strings.ToLower(strings.TrimSpace(id))
+	for _, spec := range DefaultImageModels() {
+		if spec.ModelID == lower {
+			return spec, true
+		}
+	}
+	return ImageModelSpec{}, false
+}
+
+// DefaultEnabledImageModels returns the initial globally exposed image models before the admin saves custom selections.
+func DefaultEnabledImageModels() []string {
+	return []string{
+		"gpt-image-2.6-sunburst",
+		"gpt-image-2.6-flare",
+		"gpt-image-2.5-sunburst",
+		"gpt-image-2.5-flare",
+		"gpt-image-2",
+	}
+}
+
+// IsValidGroupImageMode checks whether a key group's image_mode is supported.
+func IsValidGroupImageMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "native", "upscale_auto", "upscale_2k", "upscale_4k":
+		return true
+	default:
+		return false
+	}
+}
+
+func NormalizeGroupImageMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "upscale_auto", "upscale_2k", "upscale_4k":
+		return strings.ToLower(strings.TrimSpace(mode))
+	default:
+		return "native"
+	}
+}
+
+// ImageModelIDs returns the built-in canonical image model specs.
+func ImageModelIDs(base string) []ImageModelSpec {
+	return DefaultImageModels()
+}
+
+// ResolveGroupImageSpec parses the requested image model and applies the bound key group's image_mode.
+// Group image_mode controls whether standard requests use native output or super-resolution without
+// encoding upscale flags into model names.
+func ResolveGroupImageSpec(base string, model string, resolutionHint string, size string, groupImageMode string) (ImageModelSpec, bool) {
+	spec, ok := ParseImageModelSpec(base, model, resolutionHint)
+	if !ok {
+		return ImageModelSpec{}, false
+	}
+	// If the caller already explicitly requested upscale/native via suffix or resolutionHint, keep it.
+	if spec.Mode != "standard" {
+		return spec, true
+	}
+	switch NormalizeGroupImageMode(groupImageMode) {
+	case "upscale_2k":
+		spec.Mode = "upscale"
+		spec.Resolution = "2k"
+		spec.AllowDowngrade = false
+	case "upscale_4k":
+		spec.Mode = "upscale"
+		spec.Resolution = "4k"
+		spec.AllowDowngrade = false
+	case "upscale_auto":
+		switch inferRequestedResolutionTier(size, resolutionHint) {
+		case "4k":
+			spec.Mode = "upscale"
+			spec.Resolution = "4k"
+			spec.AllowDowngrade = false
+		case "2k":
+			spec.Mode = "upscale"
+			spec.Resolution = "2k"
+			spec.AllowDowngrade = false
+		}
+	}
+	return spec, true
+}
+
+func inferRequestedResolutionTier(size string, resolutionHint string) string {
+	hint := strings.ToLower(strings.TrimSpace(resolutionHint))
+	if strings.Contains(hint, "4k") {
+		return "4k"
+	}
+	if strings.Contains(hint, "2k") {
+		return "2k"
+	}
+	s := strings.ToLower(strings.TrimSpace(size))
+	switch s {
+	case "4k":
+		return "4k"
+	case "2k":
+		return "2k"
+	}
+	if parts := strings.Split(s, "x"); len(parts) == 2 {
+		w, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+		h, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err1 == nil && err2 == nil && w > 0 && h > 0 {
+			maxEdge := w
+			if h > maxEdge {
+				maxEdge = h
+			}
+			if maxEdge > 2048 {
+				return "4k"
+			}
+			if maxEdge > 1536 {
+				return "2k"
+			}
+		}
+	}
+	return "1k"
+}
+
+func requiresCodexDirectModel(core string) bool {
+	return strings.Contains(core, "-flare") || strings.Contains(core, "-sunburst")
 }
 
 // ParseImageModelSpec resolves a requested model ID (and optional resolution hint) into an ImageModelSpec.
 func ParseImageModelSpec(base string, model string, resolutionHint string) (ImageModelSpec, bool) {
 	if base == "" {
-		base = "gpt-image-2.6"
+		base = "gpt-image-2.6-sunburst"
 	}
 	raw := strings.TrimSpace(model)
 	if raw == "" || strings.EqualFold(raw, "auto") {
@@ -88,13 +215,82 @@ func ParseImageModelSpec(base string, model string, resolutionHint string) (Imag
 		}
 	}
 
-	if !strings.HasPrefix(rest, baseLower) {
+	// Extract optional resolution/upscale suffix from the end so both "<base>-2k"
+	// and "<gpt-image-variant>-2k" (e.g. "gpt-image-2.6-sunburst-2k") work cleanly.
+	suffixMatched := false
+	for _, s := range []struct {
+		tail           string
+		mode           string
+		resolution     string
+		requireCodex   bool
+		allowDowngrade bool
+		requirePremium bool
+	}{
+		{"-2k-upscale", "upscale", "2k", false, false, false},
+		{"-upscale-2k", "upscale", "2k", false, false, false},
+		{"-2k-sr", "upscale", "2k", false, false, false},
+		{"-sr-2k", "upscale", "2k", false, false, false},
+		{"-4k-upscale", "upscale", "4k", false, false, false},
+		{"-upscale-4k", "upscale", "4k", false, false, false},
+		{"-4k-sr", "upscale", "4k", false, false, false},
+		{"-sr-4k", "upscale", "4k", false, false, false},
+		{"-native-2k", "native", "2k", true, false, true},
+		{"-2k-native", "native", "2k", true, false, true},
+		{"-native-4k", "native", "4k", true, false, true},
+		{"-4k-native", "native", "4k", true, false, true},
+		{"-2k", "native", "2k", true, false, true},
+		{"-4k", "native", "4k", true, false, true},
+		{"-1k", "standard", "1k", false, true, false},
+	} {
+		if strings.HasSuffix(rest, s.tail) {
+			candidate := strings.TrimSuffix(rest, s.tail)
+			if candidate == baseLower || IsGPTImageGenerationModel(candidate) {
+				rest = candidate
+				spec.Mode = s.mode
+				spec.Resolution = s.resolution
+				if s.requireCodex {
+					spec.RequireCodex = true
+				}
+				if !s.allowDowngrade {
+					spec.AllowDowngrade = false
+				}
+				if s.requirePremium {
+					spec.RequirePremium = true
+				}
+				suffixMatched = true
+				break
+			}
+		}
+	}
+
+	if rest == baseLower {
+		spec.BaseModel = base
+		if meta, ok := defaultImageModelByID(rest); ok {
+			spec.UpstreamModel = meta.UpstreamModel
+			spec.DisplayName = meta.DisplayName
+			spec.Created = meta.Created
+			if meta.RequireCodex {
+				spec.RequireCodex = true
+			}
+		}
+	} else if IsGPTImageGenerationModel(rest) {
+		spec.BaseModel = rest
+		spec.UpstreamModel = rest
+		if meta, ok := defaultImageModelByID(rest); ok {
+			spec.DisplayName = meta.DisplayName
+			spec.Created = meta.Created
+			if meta.RequireCodex {
+				spec.RequireCodex = true
+			}
+		} else if requiresCodexDirectModel(rest) {
+			spec.RequireCodex = true
+		}
+	} else {
 		return ImageModelSpec{}, false
 	}
-	suffix := strings.TrimPrefix(rest, baseLower)
-	switch suffix {
-	case "", "-1k":
-		// Check optional resolution parameter only when base model was chosen
+
+	if !suffixMatched {
+		// Check optional resolution parameter only when no resolution suffix was specified in model ID.
 		switch strings.ToLower(strings.TrimSpace(resolutionHint)) {
 		case "2k":
 			spec.Mode = "native"
@@ -117,28 +313,6 @@ func ParseImageModelSpec(base string, model string, resolutionHint string) (Imag
 			spec.Resolution = "4k"
 			spec.AllowDowngrade = false
 		}
-	case "-2k", "-native-2k", "-2k-native":
-		spec.Mode = "native"
-		spec.Resolution = "2k"
-		spec.RequireCodex = true
-		spec.AllowDowngrade = false
-		spec.RequirePremium = true
-	case "-4k", "-native-4k", "-4k-native":
-		spec.Mode = "native"
-		spec.Resolution = "4k"
-		spec.RequireCodex = true
-		spec.AllowDowngrade = false
-		spec.RequirePremium = true
-	case "-2k-upscale", "-upscale-2k", "-2k-sr", "-sr-2k":
-		spec.Mode = "upscale"
-		spec.Resolution = "2k"
-		spec.AllowDowngrade = false
-	case "-4k-upscale", "-upscale-4k", "-4k-sr", "-sr-4k":
-		spec.Mode = "upscale"
-		spec.Resolution = "4k"
-		spec.AllowDowngrade = false
-	default:
-		return ImageModelSpec{}, false
 	}
 
 	if spec.RequireCodex {

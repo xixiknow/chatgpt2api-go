@@ -13,21 +13,31 @@ import (
 
 func TestParseImageModelSpec(t *testing.T) {
 	cases := []struct {
-		model     string
-		wantOK    bool
-		wantMode  string
-		wantRes   string
-		wantCodex bool
-		wantPlan  string
+		model        string
+		wantOK       bool
+		wantMode     string
+		wantRes      string
+		wantCodex    bool
+		wantPlan     string
+		wantUpstream string
 	}{
-		{"gpt-image-2.6", true, "standard", "1k", false, ""},
-		{"gpt-image-2.6-2k", true, "native", "2k", true, ""},
-		{"gpt-image-2.6-4k", true, "native", "4k", true, ""},
-		{"gpt-image-2.6-2k-upscale", true, "upscale", "2k", false, ""},
-		{"gpt-image-2.6-4k-upscale", true, "upscale", "4k", false, ""},
-		{"pro-gpt-image-2.6-4k", true, "native", "4k", true, "pro"},
-		{"plus-codex-gpt-image-2.6", true, "standard", "1k", true, "plus"},
-		{"gpt-4o", false, "", "", false, ""},
+		{"gpt-image-2.6", true, "standard", "1k", false, "", ""},
+		{"gpt-image-2.6-2k", true, "native", "2k", true, "", ""},
+		{"gpt-image-2.6-4k", true, "native", "4k", true, "", ""},
+		{"gpt-image-2.6-2k-upscale", true, "upscale", "2k", false, "", ""},
+		{"gpt-image-2.6-4k-upscale", true, "upscale", "4k", false, "", ""},
+		{"pro-gpt-image-2.6-4k", true, "native", "4k", true, "pro", ""},
+		{"plus-codex-gpt-image-2.6", true, "standard", "1k", true, "plus", ""},
+		{"gpt-image-1", true, "standard", "1k", false, "", "gpt-image-1"},
+		{"gpt-image-1.5", true, "standard", "1k", false, "", "gpt-image-1.5"},
+		{"gpt-image-2", true, "standard", "1k", false, "", "gpt-image-2"},
+		{"gpt-image-2.5-flare", true, "standard", "1k", true, "", "gpt-image-2.5-flare"},
+		{"gpt-image-2.5-sunburst", true, "standard", "1k", true, "", "gpt-image-2.5-sunburst"},
+		{"gpt-image-2.6-flare", true, "standard", "1k", true, "", "gpt-image-2.6-flare"},
+		{"gpt-image-2.6-sunburst", true, "standard", "1k", true, "", "gpt-image-2.6-sunburst"},
+		{"gpt-image-2.6-sunburst-2k", true, "native", "2k", true, "", "gpt-image-2.6-sunburst"},
+		{"gpt-image-2.5-flare-4k-upscale", true, "upscale", "4k", true, "", "gpt-image-2.5-flare"},
+		{"gpt-4o", false, "", "", false, "", ""},
 	}
 	for _, tc := range cases {
 		spec, ok := ParseImageModelSpec("gpt-image-2.6", tc.model, "")
@@ -37,7 +47,7 @@ func TestParseImageModelSpec(t *testing.T) {
 		if !ok {
 			continue
 		}
-		if spec.Mode != tc.wantMode || spec.Resolution != tc.wantRes || spec.RequireCodex != tc.wantCodex || spec.PinnedPlan != tc.wantPlan {
+		if spec.Mode != tc.wantMode || spec.Resolution != tc.wantRes || spec.RequireCodex != tc.wantCodex || spec.PinnedPlan != tc.wantPlan || spec.UpstreamModel != tc.wantUpstream {
 			t.Fatalf("model=%s: got %+v", tc.model, spec)
 		}
 		if spec.Mode == "native" && spec.AllowDowngrade {

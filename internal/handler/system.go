@@ -13,6 +13,7 @@ type SystemHandler struct {
 	config   *config.Config
 	proxy    *service.ProxyService
 	upscaler *service.UpscaleService
+	catalog  *service.CatalogService
 }
 
 func NewSystemHandler(config *config.Config, proxy *service.ProxyService) *SystemHandler {
@@ -20,6 +21,7 @@ func NewSystemHandler(config *config.Config, proxy *service.ProxyService) *Syste
 }
 
 func (h *SystemHandler) SetUpscaler(u *service.UpscaleService) { h.upscaler = u }
+func (h *SystemHandler) SetCatalog(c *service.CatalogService)  { h.catalog = c }
 
 func (h *SystemHandler) RegisterVersion(router *gin.Engine) { router.GET("/version", h.version) }
 
@@ -29,6 +31,24 @@ func (h *SystemHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.POST("/proxy/test", h.testProxy)
 	router.POST("/proxy/clearance/test", h.testClearance)
 	router.POST("/upscale/test", h.testUpscale)
+	router.GET("/models/catalog", h.modelCatalog)
+	router.POST("/models/catalog/sync", h.syncModelCatalog)
+}
+
+func (h *SystemHandler) modelCatalog(c *gin.Context) {
+	if h.catalog == nil {
+		writeError(c, http.StatusServiceUnavailable, errors.New("模型目录服务未初始化"))
+		return
+	}
+	c.JSON(http.StatusOK, h.catalog.AdminCatalog(c.Request.Context(), false))
+}
+
+func (h *SystemHandler) syncModelCatalog(c *gin.Context) {
+	if h.catalog == nil {
+		writeError(c, http.StatusServiceUnavailable, errors.New("模型目录服务未初始化"))
+		return
+	}
+	c.JSON(http.StatusOK, h.catalog.AdminCatalog(c.Request.Context(), true))
 }
 
 func (h *SystemHandler) testUpscale(c *gin.Context) {

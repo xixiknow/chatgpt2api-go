@@ -20,8 +20,9 @@ type Config struct {
 	SystemPrompt   string          `yaml:"global_system_prompt" json:"global_system_prompt"`
 	DefaultModel   string          `yaml:"default_upstream_model_name" json:"default_upstream_model_name"`
 	ThinkingEffort string          `yaml:"default_thinking_effort" json:"default_thinking_effort"`
-	ImageModelName string          `yaml:"image_model_name" json:"image_model_name"`
-	Account        AccountSettings  `yaml:"account" json:"account"`
+	ImageModelName string               `yaml:"image_model_name" json:"image_model_name"`
+	ModelCatalog   ModelCatalogSettings `yaml:"model_catalog" json:"model_catalog"`
+	Account        AccountSettings      `yaml:"account" json:"account"`
 	Image          ImageSettings    `yaml:"image" json:"image"`
 	ProxyRuntime   ProxyRuntime     `yaml:"proxy_runtime" json:"proxy_runtime"`
 	Cache          CacheSettings    `yaml:"chat_completion_cache" json:"chat_completion_cache"`
@@ -36,8 +37,68 @@ type Config struct {
 	mu             sync.RWMutex
 }
 
-// 未配置对外生图模型名称时使用的名称
-const defaultImageModelName = "gpt-image-2.6"
+// 未配置对外生图模型名称时使用的默认模型
+const defaultImageModelName = "gpt-image-2.6-sunburst"
+
+const (
+	DefaultModelCatalogRemoteURL = "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.json"
+	DefaultModelCatalogHashURL   = "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.sha256"
+)
+
+type ModelCatalogSettings struct {
+	RemoteURL           string   `yaml:"remote_url" json:"remote_url"`
+	HashURL             string   `yaml:"hash_url" json:"hash_url"`
+	SyncIntervalMinutes int      `yaml:"sync_interval_minutes" json:"sync_interval_minutes"`
+	IncludeDated        bool     `yaml:"include_dated" json:"include_dated"`
+	StrictAllowlist     bool     `yaml:"strict_allowlist" json:"strict_allowlist"`
+	Configured          bool     `yaml:"configured" json:"configured"`
+	EnabledModels       []string `yaml:"enabled_models" json:"enabled_models"`
+}
+
+func DefaultModelCatalogSettings() ModelCatalogSettings {
+	return ModelCatalogSettings{
+		RemoteURL:           DefaultModelCatalogRemoteURL,
+		HashURL:             DefaultModelCatalogHashURL,
+		SyncIntervalMinutes: 60,
+		IncludeDated:        false,
+		StrictAllowlist:     true,
+		Configured:          false,
+		EnabledModels:       []string{},
+	}
+}
+
+func normalizeModelCatalog(s ModelCatalogSettings) ModelCatalogSettings {
+	if s.SyncIntervalMinutes < 0 {
+		s.SyncIntervalMinutes = 60
+	}
+	if s.EnabledModels == nil {
+		s.EnabledModels = []string{}
+	}
+	seen := make(map[string]bool, len(s.EnabledModels))
+	cleaned := make([]string, 0, len(s.EnabledModels))
+	for _, item := range s.EnabledModels {
+		id := strings.TrimSpace(item)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		cleaned = append(cleaned, id)
+	}
+	s.EnabledModels = cleaned
+	return s
+}
+
+// ModelCatalogSnapshot returns a concurrency-safe copy of ModelCatalog settings.
+func (c *Config) ModelCatalogSnapshot() ModelCatalogSettings {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	s := c.ModelCatalog
+	if !s.Configured && s.RemoteURL == "" && s.HashURL == "" && s.SyncIntervalMinutes == 0 && len(s.EnabledModels) == 0 && !s.IncludeDated && !s.StrictAllowlist {
+		return DefaultModelCatalogSettings()
+	}
+	s.EnabledModels = append([]string(nil), s.EnabledModels...)
+	return normalizeModelCatalog(s)
+}
 
 type AccountSettings struct {
 	RefreshIntervalMinute int  `yaml:"refresh_interval_minute" json:"refresh_interval_minute"`
@@ -160,11 +221,12 @@ func Load(path string) (*Config, error) {
 	}
 	cfg := &Config{
 		DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", path: path, raw: map[string]any{},
-		Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: true},
+		ModelCatalog: DefaultModelCatalogSettings(),
+		Account:      AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: true},
 		Image: ImageSettings{
 			RetentionDays: 30, CleanupProtectGallery: true, CleanupProtectUserImages: true,
 			PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10,
-			AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500,
+			AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: defaultImageModelName, MinFreeMB: 500,
 			Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"},
 			Upscale: UpscaleSettings{Engine: "auto", FallbackBuiltin: true, TimeoutSeconds: 120, CLIModel: "realesrgan-x4plus", BuiltinSharpen: 0.65},
 		},
@@ -185,6 +247,7 @@ func Load(path string) (*Config, error) {
 	if cfg.ImageModelName == "" {
 		cfg.ImageModelName = defaultImageModelName
 	}
+	cfg.ModelCatalog = normalizeModelCatalog(cfg.ModelCatalog)
 	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
 	if cfg.DatabaseURL == "" {
 		cfg.DatabaseURL = "sqlite:///" + filepath.Join("data", "chatgpt2api.db")
@@ -309,6 +372,11 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 				value = preserveSecurity(c.raw[key], value)
 			case "backup":
 				value = preserveBackup(c.raw[key], value)
+			case "model_catalog":
+				if mc, ok := value.(map[string]any); ok {
+					mc["configured"] = true
+					value = mc
+				}
 			}
 			c.raw[key] = value
 		}
@@ -317,15 +385,18 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(c.path, data, 0600); err != nil {
-		return nil, err
+	if c.path != "" {
+		if err := os.WriteFile(c.path, data, 0600); err != nil {
+			return nil, err
+		}
 	}
 	current := Config{
 		DefaultModel: "auto", ThinkingEffort: "auto",
+		ModelCatalog: DefaultModelCatalogSettings(),
 		Image: ImageSettings{
 			RetentionDays: 30, CleanupProtectGallery: true, CleanupProtectUserImages: true,
 			PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10,
-			AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: "gpt-image-2.6", MinFreeMB: 500,
+			AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: defaultImageModelName, MinFreeMB: 500,
 			Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"},
 			Upscale: UpscaleSettings{Engine: "auto", FallbackBuiltin: true, TimeoutSeconds: 120, CLIModel: "realesrgan-x4plus", BuiltinSharpen: 0.65},
 		},
@@ -337,7 +408,7 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	if err := yaml.Unmarshal(data, &current); err != nil {
 		return nil, err
 	}
-	c.Proxy, c.BaseURL, c.SystemPrompt, c.DefaultModel, c.ThinkingEffort, c.Account, c.Image, c.ProxyRuntime, c.Cache, c.Security, c.Backup = current.Proxy, current.BaseURL, current.SystemPrompt, current.DefaultModel, current.ThinkingEffort, current.Account, current.Image, current.ProxyRuntime, current.Cache, current.Security, current.Backup
+	c.Proxy, c.BaseURL, c.SystemPrompt, c.DefaultModel, c.ThinkingEffort, c.ModelCatalog, c.Account, c.Image, c.ProxyRuntime, c.Cache, c.Security, c.Backup = current.Proxy, current.BaseURL, current.SystemPrompt, current.DefaultModel, current.ThinkingEffort, normalizeModelCatalog(current.ModelCatalog), current.Account, current.Image, current.ProxyRuntime, current.Cache, current.Security, current.Backup
 	c.ImageModelName = current.ImageModelName
 	if current.MaxUploadMB > 0 {
 		c.MaxUploadMB = current.MaxUploadMB
@@ -399,6 +470,18 @@ func (c *Config) publicLocked() map[string]any {
 	delete(backup, "secret_access_key")
 	delete(backup, "passphrase")
 	result["backup"] = backup
+	modelCatalog := map[string]any{}
+	mc := c.ModelCatalog
+	if !mc.Configured && mc.RemoteURL == "" && mc.HashURL == "" && mc.SyncIntervalMinutes == 0 && len(mc.EnabledModels) == 0 && !mc.IncludeDated && !mc.StrictAllowlist {
+		mc = DefaultModelCatalogSettings()
+	}
+	mc = normalizeModelCatalog(mc)
+	mcData, _ := yaml.Marshal(mc)
+	yaml.Unmarshal(mcData, &modelCatalog)
+	if modelCatalog["enabled_models"] == nil {
+		modelCatalog["enabled_models"] = []string{}
+	}
+	result["model_catalog"] = modelCatalog
 	maskSecrets(result)
 	return result
 }

@@ -563,8 +563,16 @@ func (h *AIHandler) images(c *gin.Context) {
 		return
 	}
 	data := make([]gin.H, 0, len(results))
+	firstSize := ""
 	for _, result := range results {
 		item := gin.H{"revised_prompt": result.RevisedPrompt}
+		if result.Width > 0 && result.Height > 0 {
+			dim := strconv.Itoa(result.Width) + "x" + strconv.Itoa(result.Height)
+			item["size"] = dim
+			if firstSize == "" {
+				firstSize = dim
+			}
+		}
 		if request.ResponseFormat == "url" {
 			item["url"] = result.URL
 		} else {
@@ -572,12 +580,52 @@ func (h *AIHandler) images(c *gin.Context) {
 		}
 		data = append(data, item)
 	}
-	response := gin.H{"created": time.Now().Unix(), "data": data, "usage": service.ImageUsage(request, results)}
+	created := time.Now().Unix()
+	outputFormat := strings.TrimSpace(request.OutputFormat)
+	if outputFormat == "" {
+		outputFormat = "png"
+	}
+	usage := service.ImageUsage(request, results)
+	response := gin.H{
+		"created":       created,
+		"model":         request.Model,
+		"quality":       request.Quality,
+		"output_format": outputFormat,
+		"data":          data,
+		"usage":         usage,
+	}
+	if firstSize != "" {
+		response["size"] = firstSize
+	}
 	if request.Stream {
 		startSSE(c)
-		response["object"] = "image.generation.result"
-		response["model"] = request.Model
-		writeSSE(c, response)
+		eventName := "image_generation.completed"
+		if request.IsEdit {
+			eventName = "image_edit.completed"
+		}
+		for idx, item := range data {
+			eventPayload := gin.H{
+				"type":          eventName,
+				"created_at":    created,
+				"model":         request.Model,
+				"quality":       request.Quality,
+				"output_format": outputFormat,
+				"revised_prompt": item["revised_prompt"],
+			}
+			if sz, ok := item["size"]; ok {
+				eventPayload["size"] = sz
+			}
+			if b64, ok := item["b64_json"]; ok {
+				eventPayload["b64_json"] = b64
+			}
+			if u, ok := item["url"]; ok {
+				eventPayload["url"] = u
+			}
+			if idx == len(data)-1 {
+				eventPayload["usage"] = usage
+			}
+			writeAnthropic(c, eventName, eventPayload)
+		}
 		c.Writer.WriteString("data: [DONE]\n\n")
 		c.Writer.Flush()
 		return
@@ -592,6 +640,8 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 			return result, err
 		}
 		result.Prompt, result.Model, result.Size, result.Quality, result.Resolution, result.ClientTaskID, result.ResponseFormat = c.PostForm("prompt"), c.DefaultPostForm("model", result.Model), c.PostForm("size"), c.DefaultPostForm("quality", result.Quality), c.PostForm("resolution"), c.PostForm("client_task_id"), c.DefaultPostForm("response_format", result.ResponseFormat)
+		result.OutputFormat = c.PostForm("output_format")
+		result.Background = c.PostForm("background")
 		count, err := strconv.Atoi(c.DefaultPostForm("n", "1"))
 		if err != nil {
 			return result, errors.New("n must be an integer")
@@ -705,6 +755,12 @@ func parseImageRequest(c *gin.Context) (service.ImageRequest, error) {
 	}
 	if value, ok := body["response_format"].(string); ok && value != "" {
 		result.ResponseFormat = value
+	}
+	if value, ok := body["output_format"].(string); ok && value != "" {
+		result.OutputFormat = value
+	}
+	if value, ok := body["background"].(string); ok && value != "" {
+		result.Background = value
 	}
 	if value, ok := body["n"].(float64); ok && value != 0 {
 		result.Count = int(value)

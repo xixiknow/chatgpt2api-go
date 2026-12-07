@@ -26,7 +26,12 @@ func TestNewEndpointsSmoke(t *testing.T) {
 	cfg := &config.Config{
 		APIKey:         "smoke-admin",
 		Version:        "1.0.0-test",
-		ImageModelName: "gpt-image-2.6",
+		ImageModelName: "gpt-image-2.6-sunburst",
+		ModelCatalog: config.ModelCatalogSettings{
+			RemoteURL:       "",
+			HashURL:         "",
+			StrictAllowlist: true,
+		},
 		Image: config.ImageSettings{
 			RetentionDays:            30,
 			CleanupProtectGallery:    true,
@@ -44,16 +49,23 @@ func TestNewEndpointsSmoke(t *testing.T) {
 	authService := service.NewAuthService(repo, cfg.APIKey)
 	accountService := service.NewAccountService(repo, proxyService)
 	catalogService := service.NewCatalogService(accountService, proxyService, cfg)
+	catalogService.SetRegistryCacheDir(t.TempDir())
 	upscaleService := service.NewUpscaleService(cfg, proxyService)
 	imageService := service.NewImageService(repo, cfg)
 	imageService.SetUpscaler(upscaleService)
 	filter := service.NewContentFilter(cfg, proxyService)
+	aiService := service.NewAIService(accountService, catalogService, imageService, logService, proxyService, cfg)
+	aiService.SetUpscaler(upscaleService)
+	aiService.SetContentFilter(filter)
 	galleryService := service.NewGalleryService(repo, imageService, filter, cfg)
 	cdkService := service.NewCDKService(repo, authService)
 	registerService := service.NewRegisterService(repo, accountService, proxyService, logService)
 
 	systemHandler := NewSystemHandler(cfg, proxyService)
 	systemHandler.SetUpscaler(upscaleService)
+	systemHandler.SetCatalog(catalogService)
+	aiHandler := NewAIHandler(aiService, logService)
+	aiHandler.SetAuth(authService)
 	authHandler := NewAuthHandler(authService, cfg.Version)
 	cdkHandler := NewCDKHandler(cdkService)
 	galleryHandler := NewGalleryHandler(galleryService)
@@ -76,6 +88,7 @@ func TestNewEndpointsSmoke(t *testing.T) {
 
 	v1 := engine.Group("/v1", identity)
 	NewCatalogHandler(catalogService, cfg).RegisterRoutes(v1)
+	aiHandler.RegisterRoutes(v1)
 
 	doJSON := func(method, path, bearer string, body any) (int, map[string]any) {
 		t.Helper()
@@ -106,29 +119,75 @@ func TestNewEndpointsSmoke(t *testing.T) {
 		t.Fatalf("/version failed: %d %+v", code, ver)
 	}
 
-	// 2. /v1/models exposes all 5 canonical image models (1K, native 2K/4K, upscale 2K/4K)
+	// 2. /v1/models exposes only clean enabled standard image models (no legacy gpt-image-2.6 or text models)
 	code, modelsResp := doJSON(http.MethodGet, "/v1/models", "smoke-admin", nil)
 	if code != 200 {
 		t.Fatalf("/v1/models failed: %d %+v", code, modelsResp)
 	}
 	wantModels := map[string]bool{
-		"gpt-image-2.6":            false,
-		"gpt-image-2.6-2k":         false,
-		"gpt-image-2.6-4k":         false,
-		"gpt-image-2.6-2k-upscale": false,
-		"gpt-image-2.6-4k-upscale": false,
+		"gpt-image-2":            false,
+		"gpt-image-2.5-flare":    false,
+		"gpt-image-2.5-sunburst": false,
+		"gpt-image-2.6-flare":    false,
+		"gpt-image-2.6-sunburst": false,
 	}
-	for _, raw := range modelsResp["data"].([]any) {
+	dataList := modelsResp["data"].([]any)
+	if len(dataList) != len(wantModels) {
+		t.Fatalf("expected %d default image models, got %d: %+v", len(wantModels), len(dataList), dataList)
+	}
+	for _, raw := range dataList {
 		m := raw.(map[string]any)
 		id, _ := m["id"].(string)
-		if _, ok := wantModels[id]; ok {
-			wantModels[id] = true
+		if m["type"] != "image" {
+			t.Fatalf("expected only image models in /v1/models, got non-image %q: %+v", id, m)
 		}
+		if _, ok := wantModels[id]; !ok {
+			t.Fatalf("unexpected model %q in default /v1/models", id)
+		}
+		wantModels[id] = true
 	}
 	for id, found := range wantModels {
 		if !found {
 			t.Fatalf("missing image model %q in /v1/models", id)
 		}
+	}
+
+	// 2b. /api/models/catalog + group binding + strict allowlist rejection
+	code, catalogResp := doJSON(http.MethodGet, "/api/models/catalog", "smoke-admin", nil)
+	if code != 200 || len(catalogResp["models"].([]any)) < 7 {
+		t.Fatalf("/api/models/catalog failed: %d %+v", code, catalogResp)
+	}
+	code, groupResp := doJSON(http.MethodPost, "/api/auth/groups", "smoke-admin", map[string]any{
+		"name":       "超分2K组",
+		"image_mode": "upscale_2k",
+		"models":     []string{"gpt-image-2.6-sunburst"},
+	})
+	if code != 200 {
+		t.Fatalf("create group failed: %d %+v", code, groupResp)
+	}
+	groupID := groupResp["item"].(map[string]any)["id"].(string)
+	code, createdKey := doJSON(http.MethodPost, "/api/auth/users", "smoke-admin", map[string]any{
+		"name":     "sub2api-2k",
+		"key":      "smoke-group-2k-key",
+		"group_id": groupID,
+		"plan":     []string{"plus"},
+		"route":    []string{"codex"},
+	})
+	if code != 200 {
+		t.Fatalf("create grouped key failed: %d %+v", code, createdKey)
+	}
+	code, groupModels := doJSON(http.MethodGet, "/v1/models", "smoke-group-2k-key", nil)
+	if code != 200 || len(groupModels["data"].([]any)) != 1 {
+		t.Fatalf("expected 1 model for grouped key, got %d %+v", code, groupModels)
+	}
+	// Requesting an unenabled model returns 400 model_not_enabled
+	code, blockedResp := doJSON(http.MethodPost, "/v1/images/generations", "smoke-group-2k-key", map[string]any{
+		"model":  "gpt-image-1",
+		"prompt": "a red apple",
+	})
+	errObj, _ := blockedResp["error"].(map[string]any)
+	if code != 400 || errObj["code"] != "model_not_enabled" {
+		t.Fatalf("expected 400 model_not_enabled, got %d %+v", code, blockedResp)
 	}
 
 	// 3. /api/upscale/test runs real 2K built-in upscaling

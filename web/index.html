@@ -1202,19 +1202,38 @@
       <div class="page-head">
         <h1 class="title-page">密钥</h1>
         <div class="row">
-          <label class="input input-sm search-input">
-            <ui-icon name="search" class="icon-sm text-subtle"></ui-icon>
-            <input type="search" placeholder="搜索名称或密钥" x-model="query" @input="page = 1">
-          </label>
-          <button type="button" class="btn btn-sm btn-primary" @click="openForm()"><ui-icon name="plus" class="icon-sm"></ui-icon>新增密钥</button>
+          <template x-if="section === 'keys'">
+            <div class="row">
+              <ui-select aria-label="按分组筛选" x-model="groupFilter" @change="page = 1">
+                <option value="">全部分组</option>
+                <option value="__none__">未分组</option>
+                <template x-for="g in groups" :key="g.id">
+                  <option :value="g.id" x-text="g.name"></option>
+                </template>
+              </ui-select>
+              <label class="input input-sm search-input">
+                <ui-icon name="search" class="icon-sm text-subtle"></ui-icon>
+                <input type="search" placeholder="搜索名称、分组或密钥" x-model="query" @input="page = 1">
+              </label>
+              <button type="button" class="btn btn-sm btn-primary" @click="openForm()"><ui-icon name="plus" class="icon-sm"></ui-icon>新增密钥</button>
+            </div>
+          </template>
+          <template x-if="section === 'groups'">
+            <button type="button" class="btn btn-sm btn-primary" @click="openGroupForm()"><ui-icon name="plus" class="icon-sm"></ui-icon>新增分组</button>
+          </template>
         </div>
       </div>
 
-      <section class="panel panel-flush">
+      <div class="tabs tabs-border" role="tablist">
+        <button type="button" role="tab" class="tab" :class="{ 'tab-active': section === 'keys' }" @click="section = 'keys'">用户密钥（<span class="num" x-text="items.length"></span>）</button>
+        <button type="button" role="tab" class="tab" :class="{ 'tab-active': section === 'groups' }" @click="section = 'groups'">分组管理（<span class="num" x-text="groups.length"></span>）</button>
+      </div>
+
+      <section class="panel panel-flush" x-show="section === 'keys'">
         <div class="table-wrap">
           <table class="table table-sm">
             <thead>
-              <tr><th>名称</th><th>等级 / 密钥</th><th>画图额度（日/月/总）</th><th>对话额度（日/月/总）</th><th>权限</th><th>启用</th><th>最近使用</th><th class="col-actions">操作</th></tr>
+              <tr><th>名称</th><th>等级 / 密钥</th><th>所属分组 / 出图模式</th><th>画图额度（日/月/总）</th><th>对话额度（日/月/总）</th><th>权限</th><th>启用</th><th>最近使用</th><th class="col-actions">操作</th></tr>
             </thead>
             <tbody>
               <template x-for="item in paged" :key="item.id">
@@ -1227,6 +1246,12 @@
                     <div class="row row-xs">
                       <span class="badge badge-sm badge-soft" :class="item.account_tier === 'premium' ? 'badge-success' : ''" x-text="item.account_tier === 'premium' ? '高级' : '普通'"></span>
                       <span class="mono copyable" title="点击复制" x-text="item.key.length > 14 ? item.key.slice(0, 6) + '…' + item.key.slice(-4) : item.key" @click="$copy(item.key)"></span>
+                    </div>
+                  </td>
+                  <td>
+                    <div class="row row-xs">
+                      <span class="text-xs" :class="item.group_name ? 'text-strong' : 'text-subtle'" x-text="item.group_name || '未分组'"></span>
+                      <span class="badge badge-sm badge-soft" :class="imageModeTone(item.image_mode)" x-text="imageModeLabel(item.image_mode)"></span>
                     </div>
                   </td>
                   <td class="text-xs num nowrap" x-text="quotaSummary(item.quotas, 'image')"></td>
@@ -1245,8 +1270,44 @@
           </table>
         </div>
         <div class="center-fill" x-show="loading"><span class="loading loading-spinner loading-sm"></span></div>
-        <div class="empty" x-show="!loading && !filtered.length"><ui-icon name="key-round"></ui-icon><span x-text="query ? '没有匹配的密钥' : '暂无用户密钥'"></span></div>
+        <div class="empty" x-show="!loading && !filtered.length"><ui-icon name="key-round"></ui-icon><span x-text="query || groupFilter ? '没有匹配的密钥' : '暂无用户密钥'"></span></div>
         <ui-pager x-show="filtered.length > size" :page="page" :size="size" :total="filtered.length" @change="page = $event.detail.page; size = $event.detail.size"></ui-pager>
+      </section>
+
+      <section class="panel panel-flush" x-show="section === 'groups'">
+        <div class="table-wrap">
+          <table class="table table-sm">
+            <thead>
+              <tr><th>分组名称</th><th>出图模式</th><th>允许模型</th><th>覆盖权限</th><th>绑定密钥</th><th>启用</th><th class="col-actions">操作</th></tr>
+            </thead>
+            <tbody>
+              <template x-for="g in groups" :key="g.id">
+                <tr>
+                  <td>
+                    <div class="text-strong" x-text="g.name"></div>
+                    <div class="text-xs text-subtle" x-show="g.description" x-text="g.description"></div>
+                  </td>
+                  <td>
+                    <span class="badge badge-sm badge-soft" :class="imageModeTone(g.image_mode)" x-text="imageModeLabel(g.image_mode)"></span>
+                  </td>
+                  <td class="text-xs text-muted">
+                    <span x-show="!g.models || !g.models.length">继承全局开放</span>
+                    <span class="mono" x-show="g.models && g.models.length" x-text="g.models.join(', ')"></span>
+                  </td>
+                  <td class="text-xs text-muted" x-text="groupPermissionText(g)"></td>
+                  <td class="num" x-text="g.key_count || 0"></td>
+                  <td><input type="checkbox" class="toggle toggle-sm" :checked="g.enabled" :aria-label="g.enabled ? '禁用分组' : '启用分组'" @change="toggleGroup(g, $event.target.checked)"></td>
+                  <td class="col-actions">
+                    <button type="button" class="btn btn-ghost btn-sm btn-square tooltip" data-tip="编辑分组" aria-label="编辑分组" @click="openGroupForm(g)"><ui-icon name="pencil" class="icon-sm"></ui-icon></button>
+                    <button type="button" class="btn btn-ghost btn-sm btn-square tooltip text-danger" data-tip="删除分组" aria-label="删除分组" @click="removeGroup(g)"><ui-icon name="trash-2" class="icon-sm"></ui-icon></button>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+        <div class="center-fill" x-show="loading"><span class="loading loading-spinner loading-sm"></span></div>
+        <div class="empty" x-show="!loading && !groups.length"><ui-icon name="layers"></ui-icon><span>暂无分组，可创建原生或超分分组并绑定不同密钥</span></div>
       </section>
 
       <dialog class="modal" x-effect="reveal.open ? $el.showModal() : $el.close()" @close="reveal.open = false">
@@ -1292,10 +1353,19 @@
               <span class="field-error" x-show="form.error" x-text="form.error"></span>
             </div>
             <div class="field">
+              <span class="field-label">绑定分组</span>
+              <ui-select class="block" aria-label="绑定分组" x-model="form.group_id">
+                <option value="">不绑定（原生直出 · 继承全局模型）</option>
+                <template x-for="g in groups" :key="g.id">
+                  <option :value="g.id" x-text="g.name + '（' + imageModeLabel(g.image_mode) + '）'"></option>
+                </template>
+              </ui-select>
+            </div>
+            <div class="field">
               <span class="field-label">用户等级</span>
               <div class="tabs tabs-box tabs-sm">
-                <button type="button" class="tab" :class="{ 'tab-active': form.account_tier === 'free' }" @click="form.account_tier = 'free'">普通（1K + 超分）</button>
-                <button type="button" class="tab" :class="{ 'tab-active': form.account_tier === 'premium' }" @click="form.account_tier = 'premium'">高级（支持原生 2K/4K）</button>
+                <button type="button" class="tab" :class="{ 'tab-active': form.account_tier === 'free' }" @click="form.account_tier = 'free'">普通</button>
+                <button type="button" class="tab" :class="{ 'tab-active': form.account_tier === 'premium' }" @click="form.account_tier = 'premium'">高级</button>
               </div>
             </div>
             <div class="grid grid-2">
@@ -1333,6 +1403,66 @@
           <div class="modal-action">
             <button type="button" class="btn btn-sm" @click="form.open = false">取消</button>
             <button type="submit" class="btn btn-sm btn-primary" :disabled="form.saving"><span class="loading loading-spinner loading-xs" x-show="form.saving"></span>保存</button>
+          </div>
+        </form>
+        <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
+      </dialog>
+
+      <dialog class="modal" x-effect="groupForm.open ? $el.showModal() : $el.close()" @close="groupForm.open = false">
+        <form class="modal-box modal-md vstack" @submit.prevent="saveGroup()">
+          <div class="modal-head">
+            <h3 class="modal-title" x-text="groupForm.id ? '编辑分组' : '新增分组'"></h3>
+            <button type="button" class="btn btn-ghost btn-sm btn-square" aria-label="关闭" @click="groupForm.open = false"><ui-icon name="x" class="icon-sm"></ui-icon></button>
+          </div>
+          <div class="grid grid-2">
+            <div class="field">
+              <label class="field-label" for="group-name">分组名称</label>
+              <input id="group-name" class="input input-sm" :class="{ 'input-error': groupForm.error }" x-model="groupForm.name" placeholder="如：超分 2K 组" @input="groupForm.error = ''">
+              <span class="field-error" x-show="groupForm.error" x-text="groupForm.error"></span>
+            </div>
+            <div class="field">
+              <label class="field-label" for="group-desc">分组说明</label>
+              <input id="group-desc" class="input input-sm" x-model="groupForm.description" placeholder="可选，如用于 sub2api-terra 2K 通道">
+            </div>
+          </div>
+          <div class="field">
+            <span class="field-label">出图模式</span>
+            <div class="tabs tabs-box tabs-sm segmented">
+              <template x-for="[value, label] in imageModes" :key="value">
+                <button type="button" class="tab" :class="{ 'tab-active': groupForm.image_mode === value }" @click="groupForm.image_mode = value" x-text="label"></button>
+              </template>
+            </div>
+            <span class="text-xs text-subtle" x-text="imageModeDesc(groupForm.image_mode)"></span>
+          </div>
+          <div class="field">
+            <span class="field-label">分组允许模型（留空表示继承「设置 → 模型配置」中全部已开放模型）</span>
+            <ui-select class="block" multiple aria-label="分组允许模型" x-model="groupForm.models">
+              <template x-for="m in availableModels" :key="m">
+                <option :value="m" x-text="m"></option>
+              </template>
+            </ui-select>
+          </div>
+          <div class="grid grid-2">
+            <div class="field">
+              <span class="field-label">覆盖订阅等级（可选，留空沿用密钥）</span>
+              <ui-select class="block" multiple aria-label="覆盖订阅等级" x-model="groupForm.plan">
+                <option value="free">Free</option>
+                <option value="plus">Plus</option>
+                <option value="team">Team</option>
+                <option value="pro">Pro</option>
+              </ui-select>
+            </div>
+            <div class="field">
+              <span class="field-label">覆盖线路（可选，留空沿用密钥）</span>
+              <ui-select class="block" multiple aria-label="覆盖线路" x-model="groupForm.route">
+                <option value="web">Web</option>
+                <option value="codex">Codex</option>
+              </ui-select>
+            </div>
+          </div>
+          <div class="modal-action">
+            <button type="button" class="btn btn-sm" @click="groupForm.open = false">取消</button>
+            <button type="submit" class="btn btn-sm btn-primary" :disabled="groupForm.saving"><span class="loading loading-spinner loading-xs" x-show="groupForm.saving"></span>保存</button>
           </div>
         </form>
         <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
@@ -1755,8 +1885,8 @@
             <!-- 全局设置 -->
             <div x-show="tab === 'global'">
               <div class="setting-row">
-                <div class="setting-text"><div class="setting-name">生图模型名称</div><p class="setting-desc">对外提供的生图模型名称，留空使用 gpt-image-2.6。</p></div>
-                <input class="input input-sm mono" x-model="config.image_model_name" placeholder="gpt-image-2.6">
+                <div class="setting-text"><div class="setting-name">默认生图模型</div><p class="setting-desc">请求未传 model 时使用的默认生图模型，留空使用 gpt-image-2.6-sunburst。</p></div>
+                <input class="input input-sm mono" x-model="config.image_model_name" placeholder="gpt-image-2.6-sunburst">
               </div>
               <div class="setting-row">
                 <div class="setting-text"><div class="setting-name">默认上游模型</div><p class="setting-desc">网页对话、网页生图和语音请求上游时使用的模型，auto 由上游自动选择。</p></div>
@@ -1767,16 +1897,96 @@
                 <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in thinking"><button type="button" class="tab" :class="{ 'tab-active': config.default_thinking_effort === value }" @click="config.default_thinking_effort = value" x-text="label"></button></template></div>
               </div>
               <div class="setting-row">
-                <div class="setting-text"><div class="setting-name">Codex 生图模型</div><p class="setting-desc">Codex 线路生成图片时调用的模型。</p></div>
+                <div class="setting-text"><div class="setting-name">Codex 生图模型</div><p class="setting-desc">Codex 线路走 Responses 兜底时调用的主控模型。</p></div>
                 <input class="input input-sm mono" x-model="config.image_codex_model" placeholder="gpt-6-luna">
               </div>
               <div class="setting-row">
-                <div class="setting-text"><div class="setting-name">Codex 画图模型</div><p class="setting-desc">Codex 线路实际生成图片的画图工具所用模型。</p></div>
-                <input class="input input-sm mono" x-model="config.image_codex_image_model" placeholder="gpt-image-2.6">
+                <div class="setting-text"><div class="setting-name">Codex 默认画图模型</div><p class="setting-desc">请求未指定具体子型号时 Codex 线路使用的画图模型。</p></div>
+                <input class="input input-sm mono" x-model="config.image_codex_image_model" placeholder="gpt-image-2.6-sunburst">
               </div>
               <div class="setting-row setting-row-block">
                 <div class="setting-text"><div class="setting-name">全局附加指令</div><p class="setting-desc">每次请求都会作为系统指令附加在对话最前面。</p></div>
                 <textarea class="textarea textarea-sm" rows="8" x-model="config.global_system_prompt" placeholder="输入统一约束或角色设定"></textarea>
+              </div>
+            </div>
+
+            <!-- 模型配置 -->
+            <div x-show="tab === 'models'">
+              <div class="setting-row">
+                <div class="inline-stats" x-show="modelCatalog">
+                  <span>来源：<strong x-text="{ remote: '远程同步', cache: '本地缓存', builtin: '内置兜底' }[modelCatalog?.source] || '—'"></strong></span>
+                  <span>发现模型：<strong class="num" x-text="modelCatalog?.models?.length || 0"></strong></span>
+                  <span>已开放：<strong class="num" x-text="(config.model_catalog.enabled_models || []).length"></strong></span>
+                  <span x-show="modelCatalog?.last_synced_at">上次同步：<strong class="num" x-text="$short(modelCatalog?.last_synced_at)"></strong></span>
+                </div>
+                <button type="button" class="btn btn-sm" :disabled="busy" @click="syncModels()">
+                  <span class="loading loading-spinner loading-xs" x-show="busy === 'sync-models'"></span>
+                  <ui-icon name="refresh-cw" class="icon-sm" x-show="busy !== 'sync-models'"></ui-icon>同步模型库
+                </button>
+              </div>
+              <div role="alert" class="alert alert-soft alert-warning settings-alert" x-show="modelCatalog?.last_error">
+                <ui-icon name="triangle-alert"></ui-icon>
+                <span x-text="'上次远程同步失败（当前已自动降级）：' + modelCatalog?.last_error"></span>
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">远程模型库 JSON 地址</div><p class="setting-desc">开源 LiteLLM 模型目录地址，仅筛选 OpenAI 图片模型。</p></div>
+                <input class="input input-sm mono" x-model="config.model_catalog.remote_url" placeholder="https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.json">
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">SHA256 校验地址</div><p class="setting-desc">定时同步时先对比哈希，有更新才重新下载完整目录。</p></div>
+                <input class="input input-sm mono" x-model="config.model_catalog.hash_url" placeholder="https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.sha256">
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">自动同步间隔</div><p class="setting-desc">后台定时检查远程哈希更新的周期，0 为仅手动同步。</p></div>
+                <label class="input input-sm"><input type="number" min="0" x-model.number="config.model_catalog.sync_interval_minutes"><span class="text-subtle">分钟</span></label>
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">显示日期快照</div><p class="setting-desc">是否在列表中展示带日期后缀的快照模型（如 -2026-09-08）。</p></div>
+                <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in onOff"><button type="button" class="tab" :class="{ 'tab-active': config.model_catalog.include_dated === value }" @click="config.model_catalog.include_dated = value" x-text="label"></button></template></div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">严格白名单拦截</div><p class="setting-desc">开启后未勾选的模型将拒绝生图请求（返回 400）；关闭则仅在 /v1/models 隐藏。</p></div>
+                <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in onOff"><button type="button" class="tab" :class="{ 'tab-active': config.model_catalog.strict_allowlist === value }" @click="config.model_catalog.strict_allowlist = value" x-text="label"></button></template></div>
+              </div>
+              <div class="setting-row setting-row-block">
+                <div class="row row-between row-wrap">
+                  <div class="setting-text"><div class="setting-name">开放图片模型清单</div><p class="setting-desc">勾选需要通过 /v1/models 对外开放的标准图片模型；是否超分请在「密钥 → 分组管理」中按分组绑定密钥控制。</p></div>
+                  <div class="row row-xs">
+                    <button type="button" class="btn btn-ghost btn-sm" @click="selectAllModels()">全选</button>
+                    <button type="button" class="btn btn-ghost btn-sm" @click="selectRecommendedModels()">默认推荐</button>
+                    <button type="button" class="btn btn-ghost btn-sm" @click="clearSelectedModels()">清空</button>
+                  </div>
+                </div>
+                <div class="table-wrap">
+                  <table class="table table-sm">
+                    <thead>
+                      <tr><th>开放</th><th>模型 ID</th><th>展示名称</th><th>线路能力</th><th>来源</th></tr>
+                    </thead>
+                    <tbody>
+                      <template x-for="m in (modelCatalog?.models || [])" :key="m.id">
+                        <tr>
+                          <td><input type="checkbox" class="checkbox checkbox-sm" :checked="isModelEnabled(m.id)" @change="toggleEnabledModel(m.id, $event.target.checked)" :aria-label="'开放 ' + m.id"></td>
+                          <td><span class="mono copyable" title="点击复制" x-text="m.id" @click="$copy(m.id)"></span></td>
+                          <td x-text="m.display_name || m.id"></td>
+                          <td>
+                            <span class="badge badge-sm badge-soft" :class="m.requires_codex ? 'badge-info' : ''" x-text="m.requires_codex ? 'Codex 直调' : (m.uses_codex_direct ? 'Codex 直调 / Web' : 'Web / Codex')"></span>
+                          </td>
+                          <td><span class="badge badge-sm badge-soft" x-text="{ remote: '远程', cache: '缓存', builtin: '内置', custom: '自定义' }[m.source] || m.source"></span></td>
+                        </tr>
+                      </template>
+                    </tbody>
+                  </table>
+                </div>
+                <div class="empty" x-show="!modelCatalog || !(modelCatalog.models || []).length"><ui-icon name="list-tree"></ui-icon><span>暂无模型数据，请点击「同步模型库」</span></div>
+              </div>
+              <div class="setting-row setting-row-block">
+                <div class="setting-text"><div class="setting-name">对外 /v1/models 预览</div><p class="setting-desc">保存后，sub2api-terra 等下游客户端通过 GET /v1/models 同步到的模型列表。</p></div>
+                <div class="row row-wrap" x-show="(config.model_catalog.enabled_models || []).length">
+                  <template x-for="id in (config.model_catalog.enabled_models || [])" :key="id">
+                    <ui-model :name="id"></ui-model>
+                  </template>
+                </div>
+                <div class="text-xs text-subtle" x-show="!(config.model_catalog.enabled_models || []).length">当前未勾选任何开放模型</div>
               </div>
             </div>
 
@@ -1826,7 +2036,7 @@
             <div x-show="tab === 'upscale'">
               <div role="alert" class="alert alert-soft alert-info settings-alert">
                 <ui-icon name="sparkles"></ui-icon>
-                <span>选择超分模型（如 <code class="mono">gpt-image-2.6-2k-upscale</code> / <code class="mono">-4k-upscale</code>）或一键超分时使用。推荐配置 AI 超分（HTTP 服务或本地 Real-ESRGAN CLI），画质远优于纯数学算法；未配置时可由内置引擎零依赖兜底。</span>
+                <span>在「密钥 → 分组管理」中为分组启用超分模式（按尺寸自动超分 / 超分 2K / 超分 4K）或使用一键超分时调用。推荐配置 AI 超分（HTTP 服务或本地 Real-ESRGAN CLI），画质远优于纯数学算法；未配置时可由内置引擎零依赖兜底。</span>
               </div>
               <div class="setting-row">
                 <div class="setting-text"><div class="setting-name">超分引擎模式</div><p class="setting-desc">自动模式按 HTTP AI → 本地 CLI → 内置算法依次选择。</p></div>
