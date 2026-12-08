@@ -47,14 +47,20 @@ const (
 	DefaultModelCatalogHashURL   = "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.sha256"
 )
 
+type CustomImageModel struct {
+	ID          string `yaml:"id" json:"id"`
+	DisplayName string `yaml:"display_name,omitempty" json:"display_name,omitempty"`
+}
+
 type ModelCatalogSettings struct {
-	RemoteURL           string   `yaml:"remote_url" json:"remote_url"`
-	HashURL             string   `yaml:"hash_url" json:"hash_url"`
-	SyncIntervalMinutes int      `yaml:"sync_interval_minutes" json:"sync_interval_minutes"`
-	IncludeDated        bool     `yaml:"include_dated" json:"include_dated"`
-	StrictAllowlist     bool     `yaml:"strict_allowlist" json:"strict_allowlist"`
-	Configured          bool     `yaml:"configured" json:"configured"`
-	EnabledModels       []string `yaml:"enabled_models" json:"enabled_models"`
+	RemoteURL           string             `yaml:"remote_url" json:"remote_url"`
+	HashURL             string             `yaml:"hash_url" json:"hash_url"`
+	SyncIntervalMinutes int                `yaml:"sync_interval_minutes" json:"sync_interval_minutes"`
+	IncludeDated        bool               `yaml:"include_dated" json:"include_dated"`
+	StrictAllowlist     bool               `yaml:"strict_allowlist" json:"strict_allowlist"`
+	Configured          bool               `yaml:"configured" json:"configured"`
+	EnabledModels       []string           `yaml:"enabled_models" json:"enabled_models"`
+	CustomModels        []CustomImageModel `yaml:"custom_models" json:"custom_models"`
 }
 
 func DefaultModelCatalogSettings() ModelCatalogSettings {
@@ -66,6 +72,7 @@ func DefaultModelCatalogSettings() ModelCatalogSettings {
 		StrictAllowlist:     true,
 		Configured:          false,
 		EnabledModels:       []string{},
+		CustomModels:        []CustomImageModel{},
 	}
 }
 
@@ -79,7 +86,7 @@ func normalizeModelCatalog(s ModelCatalogSettings) ModelCatalogSettings {
 	seen := make(map[string]bool, len(s.EnabledModels))
 	cleaned := make([]string, 0, len(s.EnabledModels))
 	for _, item := range s.EnabledModels {
-		id := strings.TrimSpace(item)
+		id := strings.ToLower(strings.TrimSpace(item))
 		if id == "" || seen[id] {
 			continue
 		}
@@ -87,6 +94,24 @@ func normalizeModelCatalog(s ModelCatalogSettings) ModelCatalogSettings {
 		cleaned = append(cleaned, id)
 	}
 	s.EnabledModels = cleaned
+
+	if s.CustomModels == nil {
+		s.CustomModels = []CustomImageModel{}
+	}
+	customSeen := make(map[string]bool, len(s.CustomModels))
+	cleanedCustom := make([]CustomImageModel, 0, len(s.CustomModels))
+	for _, item := range s.CustomModels {
+		id := strings.ToLower(strings.TrimSpace(item.ID))
+		if id == "" || customSeen[id] {
+			continue
+		}
+		customSeen[id] = true
+		cleanedCustom = append(cleanedCustom, CustomImageModel{
+			ID:          id,
+			DisplayName: strings.TrimSpace(item.DisplayName),
+		})
+	}
+	s.CustomModels = cleanedCustom
 	return s
 }
 
@@ -95,10 +120,11 @@ func (c *Config) ModelCatalogSnapshot() ModelCatalogSettings {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	s := c.ModelCatalog
-	if !s.Configured && s.RemoteURL == "" && s.HashURL == "" && s.SyncIntervalMinutes == 0 && len(s.EnabledModels) == 0 && !s.IncludeDated && !s.StrictAllowlist {
+	if !s.Configured && s.RemoteURL == "" && s.HashURL == "" && s.SyncIntervalMinutes == 0 && len(s.EnabledModels) == 0 && len(s.CustomModels) == 0 && !s.IncludeDated && !s.StrictAllowlist {
 		return DefaultModelCatalogSettings()
 	}
 	s.EnabledModels = append([]string(nil), s.EnabledModels...)
+	s.CustomModels = append([]CustomImageModel(nil), s.CustomModels...)
 	return normalizeModelCatalog(s)
 }
 
@@ -604,7 +630,7 @@ func (c *Config) publicLocked() map[string]any {
 	result["backup"] = backup
 	modelCatalog := map[string]any{}
 	mc := c.ModelCatalog
-	if !mc.Configured && mc.RemoteURL == "" && mc.HashURL == "" && mc.SyncIntervalMinutes == 0 && len(mc.EnabledModels) == 0 && !mc.IncludeDated && !mc.StrictAllowlist {
+	if !mc.Configured && mc.RemoteURL == "" && mc.HashURL == "" && mc.SyncIntervalMinutes == 0 && len(mc.EnabledModels) == 0 && len(mc.CustomModels) == 0 && !mc.IncludeDated && !mc.StrictAllowlist {
 		mc = DefaultModelCatalogSettings()
 	}
 	mc = normalizeModelCatalog(mc)
@@ -612,6 +638,9 @@ func (c *Config) publicLocked() map[string]any {
 	yaml.Unmarshal(mcData, &modelCatalog)
 	if modelCatalog["enabled_models"] == nil {
 		modelCatalog["enabled_models"] = []string{}
+	}
+	if modelCatalog["custom_models"] == nil {
+		modelCatalog["custom_models"] = []CustomImageModel{}
 	}
 	result["model_catalog"] = modelCatalog
 	proxyPool := map[string]any{}

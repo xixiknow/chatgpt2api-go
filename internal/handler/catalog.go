@@ -30,17 +30,16 @@ func (h *CatalogHandler) list(c *gin.Context) {
 	data := make([]gin.H, 0, len(items))
 	for _, m := range items {
 		item := gin.H{
-			"id":            m.ID,
-			"object":        "model",
-			"created":       m.Created,
-			"owned_by":      "openai",
-			"permission":    []any{},
-			"root":          m.ID,
-			"parent":        nil,
-			"type":          "image",
-			"mode":          "standard",
-			"resolution":    "1k",
-			"require_codex": m.RequiresCodex,
+			"id":         m.ID,
+			"object":     "model",
+			"created":    m.Created,
+			"owned_by":   "openai",
+			"permission": []any{},
+			"root":       m.ID,
+			"parent":     nil,
+			"type":       "image",
+			"mode":       "standard",
+			"resolution": "1k",
 		}
 		if m.DisplayName != "" {
 			item["display_name"] = m.DisplayName

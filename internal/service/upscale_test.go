@@ -31,12 +31,12 @@ func TestParseImageModelSpec(t *testing.T) {
 		{"gpt-image-1", true, "standard", "1k", false, "", "gpt-image-1"},
 		{"gpt-image-1.5", true, "standard", "1k", false, "", "gpt-image-1.5"},
 		{"gpt-image-2", true, "standard", "1k", false, "", "gpt-image-2"},
-		{"gpt-image-2.5-flare", true, "standard", "1k", true, "", "gpt-image-2.5-flare"},
-		{"gpt-image-2.5-sunburst", true, "standard", "1k", true, "", "gpt-image-2.5-sunburst"},
-		{"gpt-image-2.6-flare", true, "standard", "1k", true, "", "gpt-image-2.6-flare"},
-		{"gpt-image-2.6-sunburst", true, "standard", "1k", true, "", "gpt-image-2.6-sunburst"},
+		{"gpt-image-2.5-flare", true, "standard", "1k", false, "", "gpt-image-2.5-flare"},
+		{"gpt-image-2.5-sunburst", true, "standard", "1k", false, "", "gpt-image-2.5-sunburst"},
+		{"gpt-image-2.6-flare", true, "standard", "1k", false, "", "gpt-image-2.6-flare"},
+		{"gpt-image-2.6-sunburst", true, "standard", "1k", false, "", "gpt-image-2.6-sunburst"},
 		{"gpt-image-2.6-sunburst-2k", true, "native", "2k", true, "", "gpt-image-2.6-sunburst"},
-		{"gpt-image-2.5-flare-4k-upscale", true, "upscale", "4k", true, "", "gpt-image-2.5-flare"},
+		{"gpt-image-2.5-flare-4k-upscale", true, "upscale", "4k", false, "", "gpt-image-2.5-flare"},
 		{"gpt-4o", false, "", "", false, "", ""},
 	}
 	for _, tc := range cases {

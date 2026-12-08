@@ -2814,6 +2814,8 @@ Alpine.data("settings", () => ({
   targetUrl: "https://chatgpt.com",
   sensitiveText: "",
   modelCatalog: null,
+  customModelId: "",
+  customModelName: "",
   backups: [],
   backupState: null,
   backupDetail: null,
@@ -2856,8 +2858,12 @@ Alpine.data("settings", () => ({
         strict_allowlist: true,
         configured: false,
         enabled_models: [],
+        custom_models: [],
         ...(config.model_catalog || {}),
       };
+      if (!Array.isArray(config.model_catalog.custom_models)) {
+        config.model_catalog.custom_models = [];
+      }
       if (!config.model_catalog.configured && !(config.model_catalog.enabled_models || []).length) {
         config.model_catalog.enabled_models = [...RECOMMENDED_IMAGE_MODELS];
       }
@@ -2904,6 +2910,8 @@ Alpine.data("settings", () => ({
   undo() {
     this.config = JSON.parse(JSON.stringify(this.saved));
     this.sensitiveText = (this.config.security?.sensitive_words || []).join("\n");
+    this.customModelId = "";
+    this.customModelName = "";
     this.results = {};
   },
 
@@ -2944,6 +2952,84 @@ Alpine.data("settings", () => ({
     });
   },
 
+  get catalogModels() {
+    const customList = Array.isArray(this.config?.model_catalog?.custom_models) ? this.config.model_catalog.custom_models : [];
+    const enabledList = Array.isArray(this.config?.model_catalog?.enabled_models) ? this.config.model_catalog.enabled_models : [];
+    const customById = new Map();
+    for (const item of customList) {
+      const id = String(item?.id || "").trim().toLowerCase();
+      if (id) customById.set(id, { id, display_name: String(item?.display_name || "").trim() });
+    }
+    const items = [];
+    const seen = new Set();
+    for (const m of (this.modelCatalog?.models || [])) {
+      const id = String(m?.id || "").trim().toLowerCase();
+      if (!id || seen.has(id) || m.source === "custom") continue;
+      seen.add(id);
+      const override = customById.get(id);
+      items.push({
+        ...m,
+        id,
+        display_name: (override && override.display_name) || m.display_name || id,
+      });
+    }
+    for (const cm of customById.values()) {
+      if (seen.has(cm.id)) continue;
+      seen.add(cm.id);
+      items.push({
+        id: cm.id,
+        display_name: cm.display_name || cm.id,
+        source: "custom",
+      });
+    }
+    for (const rawId of enabledList) {
+      const id = String(rawId || "").trim().toLowerCase();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      items.push({
+        id,
+        display_name: id,
+        source: "custom",
+      });
+    }
+    return items;
+  },
+
+  addCustomModel() {
+    const id = String(this.customModelId || "").trim().toLowerCase();
+    const displayName = String(this.customModelName || "").trim();
+    if (!id) {
+      toast("请输入模型 ID", "warning");
+      return;
+    }
+    if (/\s/.test(id)) {
+      toast("模型 ID 不能包含空格", "warning");
+      return;
+    }
+    const list = [...(this.config.model_catalog.custom_models || [])];
+    const idx = list.findIndex((item) => String(item?.id || "").trim().toLowerCase() === id);
+    if (idx >= 0) {
+      list[idx] = { id, display_name: displayName || list[idx].display_name || "" };
+    } else {
+      list.push({ id, display_name: displayName });
+    }
+    this.config.model_catalog.custom_models = list;
+    this.toggleEnabledModel(id, true);
+    this.customModelId = "";
+    this.customModelName = "";
+  },
+
+  removeCustomModel(id) {
+    const target = String(id || "").trim().toLowerCase();
+    if (!target) return;
+    this.config.model_catalog.custom_models = (this.config.model_catalog.custom_models || []).filter(
+      (item) => String(item?.id || "").trim().toLowerCase() !== target,
+    );
+    this.config.model_catalog.enabled_models = (this.config.model_catalog.enabled_models || []).filter(
+      (item) => String(item || "").trim().toLowerCase() !== target,
+    );
+  },
+
   isModelEnabled(id) {
     return (this.config?.model_catalog?.enabled_models || []).includes(id);
   },
@@ -2955,11 +3041,11 @@ Alpine.data("settings", () => ({
   },
 
   selectAllModels() {
-    this.config.model_catalog.enabled_models = (this.modelCatalog?.models || []).map((m) => m.id);
+    this.config.model_catalog.enabled_models = this.catalogModels.map((m) => m.id);
   },
 
   selectRecommendedModels() {
-    const known = new Set((this.modelCatalog?.models || []).map((m) => m.id));
+    const known = new Set(this.catalogModels.map((m) => m.id));
     this.config.model_catalog.enabled_models = RECOMMENDED_IMAGE_MODELS.filter((id) => !known.size || known.has(id));
   },
 

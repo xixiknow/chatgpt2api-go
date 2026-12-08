@@ -151,3 +151,82 @@ func TestKeyGroupsAuthAndCatalogFiltering(t *testing.T) {
 		t.Fatalf("expected unbound native identity, got %+v", identAfter)
 	}
 }
+
+func TestCustomImageModelsAndRouteNeutrality(t *testing.T) {
+	ctx := context.Background()
+	cfg := &config.Config{
+		ImageModelName: "gpt-image-2.6-sunburst",
+		ModelCatalog: config.ModelCatalogSettings{
+			Configured:      true,
+			StrictAllowlist: true,
+			EnabledModels:   []string{"gpt-image-2.6-sunburst", "my-custom-draw"},
+			CustomModels: []config.CustomImageModel{
+				{ID: "my-custom-draw", DisplayName: "我的自定义画图"},
+				{ID: "disabled-custom-model", DisplayName: "未开放模型"},
+			},
+		},
+	}
+	catalog := NewCatalogService(nil, nil, cfg)
+	catalog.SetRegistryCacheDir(t.TempDir())
+	ai := NewAIService(nil, catalog, nil, nil, nil, cfg)
+
+	// 1. Standard models must not force Codex route at model layer.
+	webOnlyUser := Identity{Role: "user", Tier: "standard", Routes: []string{"web"}}
+	for _, modelID := range []string{"gpt-image-2.6-sunburst", "gpt-image-2.6-flare", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare"} {
+		if err := ai.ValidateImageAccess(webOnlyUser, modelID); err != nil {
+			t.Fatalf("expected web-only user to access %s without model-level route lock, got %v", modelID, err)
+		}
+	}
+
+	// 2. AdminCatalog includes custom models with display name and without route capability fields.
+	adminView := catalog.AdminCatalog(ctx, false)
+	modelsRaw, ok := adminView["models"].([]map[string]any)
+	if !ok {
+		t.Fatalf("unexpected models type in AdminCatalog: %T", adminView["models"])
+	}
+	foundCustom := false
+	for _, m := range modelsRaw {
+		if _, has := m["requires_codex"]; has {
+			t.Fatalf("unexpected requires_codex field in AdminCatalog item: %+v", m)
+		}
+		if _, has := m["uses_codex_direct"]; has {
+			t.Fatalf("unexpected uses_codex_direct field in AdminCatalog item: %+v", m)
+		}
+		if m["id"] == "my-custom-draw" {
+			foundCustom = true
+			if m["display_name"] != "我的自定义画图" || m["source"] != "custom" || m["enabled"] != true {
+				t.Fatalf("unexpected custom model metadata: %+v", m)
+			}
+		}
+	}
+	if !foundCustom {
+		t.Fatal("expected my-custom-draw in AdminCatalog")
+	}
+
+	// 3. GlobalEnabledModels exposes custom model with custom display name.
+	exposed := catalog.GlobalEnabledModels(ctx, false)
+	foundExposed := false
+	for _, m := range exposed {
+		if m.ID == "my-custom-draw" && m.DisplayName == "我的自定义画图" && m.Source == "custom" {
+			foundExposed = true
+		}
+	}
+	if !foundExposed {
+		t.Fatalf("expected my-custom-draw in GlobalEnabledModels, got %+v", exposed)
+	}
+
+	// 4. Custom model works in IsImageModel, IsModelAllowed, and resolveImageSpec (with group upscale).
+	if !ai.IsImageModel("my-custom-draw") {
+		t.Fatal("expected IsImageModel(my-custom-draw) == true")
+	}
+	if !catalog.IsModelAllowed(ctx, webOnlyUser, "my-custom-draw") {
+		t.Fatal("expected enabled custom model my-custom-draw allowed")
+	}
+	if catalog.IsModelAllowed(ctx, webOnlyUser, "disabled-custom-model") {
+		t.Fatal("expected unenabled custom model disabled-custom-model blocked under strict allowlist")
+	}
+	spec, ok := ai.resolveImageSpec("my-custom-draw", "", "1024x1024", "upscale_2k")
+	if !ok || spec.UpstreamModel != "my-custom-draw" || spec.Mode != "upscale" || spec.Resolution != "2k" || spec.RequireCodex {
+		t.Fatalf("unexpected resolved spec for custom model: ok=%v spec=%+v", ok, spec)
+	}
+}

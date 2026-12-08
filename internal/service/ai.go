@@ -547,7 +547,7 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 			request.Model = s.config.ImageModelName
 		}
 	}
-	spec, ok := ResolveGroupImageSpec(s.config.ImageModelName, request.Model, request.Resolution, request.Size, ident.ImageMode)
+	spec, ok := s.resolveImageSpec(request.Model, request.Resolution, request.Size, ident.ImageMode)
 	if !ok {
 		err := newImageError(fmt.Errorf("unsupported image model, supported models: %s", s.supportedImageModelList()))
 		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
@@ -624,9 +624,58 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 	return results, nil
 }
 
+func (s *AIService) resolveImageSpec(model string, resolutionHint string, size string, groupImageMode string) (ImageModelSpec, bool) {
+	if spec, ok := ResolveGroupImageSpec(s.config.ImageModelName, model, resolutionHint, size, groupImageMode); ok {
+		return spec, true
+	}
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" || s.catalog == nil || !s.catalog.IsConfiguredImageModel(trimmed) {
+		return ImageModelSpec{}, false
+	}
+	lower := strings.ToLower(trimmed)
+	displayName := ""
+	if cm, ok := s.catalog.LookupCustomModel(lower); ok {
+		displayName = strings.TrimSpace(cm.DisplayName)
+	}
+	spec := ImageModelSpec{
+		ModelID:        trimmed,
+		BaseModel:      lower,
+		UpstreamModel:  trimmed,
+		DisplayName:    displayName,
+		Mode:           "standard",
+		Resolution:     "1k",
+		AllowDowngrade: true,
+	}
+	switch strings.ToLower(strings.TrimSpace(resolutionHint)) {
+	case "2k":
+		spec.Mode = "native"
+		spec.Resolution = "2k"
+		spec.RequireCodex = true
+		spec.AllowDowngrade = false
+		spec.RequirePremium = true
+	case "4k":
+		spec.Mode = "native"
+		spec.Resolution = "4k"
+		spec.RequireCodex = true
+		spec.AllowDowngrade = false
+		spec.RequirePremium = true
+	case "2k-upscale", "2k_upscale", "upscale-2k":
+		spec.Mode = "upscale"
+		spec.Resolution = "2k"
+		spec.AllowDowngrade = false
+	case "4k-upscale", "4k_upscale", "upscale-4k":
+		spec.Mode = "upscale"
+		spec.Resolution = "4k"
+		spec.AllowDowngrade = false
+	}
+	return ApplyGroupImageMode(spec, resolutionHint, size, groupImageMode), true
+}
+
 func (s *AIService) IsImageModel(model string) bool {
-	_, ok := ParseImageModelSpec(s.config.ImageModelName, model, "")
-	return ok
+	if _, ok := ParseImageModelSpec(s.config.ImageModelName, model, ""); ok {
+		return true
+	}
+	return s.catalog != nil && s.catalog.IsConfiguredImageModel(model)
 }
 
 func (s *AIService) supportedImageModelList() string {

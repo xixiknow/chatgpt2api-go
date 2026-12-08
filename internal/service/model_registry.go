@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
-	chatgpt "github.com/basketikun/chatgpt2api/internal/upstream"
 	http "github.com/bogdanfinn/fhttp"
 )
 
@@ -25,16 +24,14 @@ const maxModelRegistryBodyBytes = 16 << 20
 
 var datedModelSuffixPattern = regexp.MustCompile(`-\d{4}-\d{2}-\d{2}$`)
 
-// DiscoveredImageModel describes an OpenAI image model discovered from the open-source catalog or fallback.
+// DiscoveredImageModel describes an OpenAI image model discovered from the open-source catalog or custom settings.
 type DiscoveredImageModel struct {
 	ID                 string   `json:"id"`
 	DisplayName        string   `json:"display_name"`
 	Created            int64    `json:"created"`
-	RequiresCodex      bool     `json:"requires_codex"`
-	UsesCodexDirect    bool     `json:"uses_codex_direct"`
 	SupportedEndpoints []string `json:"supported_endpoints,omitempty"`
 	Dated              bool     `json:"dated"`
-	Source             string   `json:"source"` // remote | cache | builtin
+	Source             string   `json:"source"` // remote | cache | builtin | custom
 }
 
 type ModelRegistryState struct {
@@ -356,16 +353,10 @@ func buildDiscoveredImageModel(id string, source string, endpoints []string, def
 	if displayName == "" {
 		displayName = formatImageModelDisplayName(lower)
 	}
-	reqCodex := requiresCodexDirectModel(lower) || chatgpt.RequiresCodexDirectImages(lower)
-	if hasDefault && meta.RequireCodex {
-		reqCodex = true
-	}
 	return DiscoveredImageModel{
 		ID:                 lower,
 		DisplayName:        displayName,
 		Created:            created,
-		RequiresCodex:      reqCodex,
-		UsesCodexDirect:    chatgpt.UsesCodexDirectImages(lower),
 		SupportedEndpoints: endpoints,
 		Dated:              datedModelSuffixPattern.MatchString(lower),
 		Source:             source,

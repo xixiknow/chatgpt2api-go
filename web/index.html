@@ -2225,7 +2225,7 @@
               <div class="setting-row">
                 <div class="inline-stats" x-show="modelCatalog">
                   <span>来源：<strong x-text="{ remote: '远程同步', cache: '本地缓存', builtin: '内置兜底' }[modelCatalog?.source] || '—'"></strong></span>
-                  <span>发现模型：<strong class="num" x-text="modelCatalog?.models?.length || 0"></strong></span>
+                  <span>模型总数：<strong class="num" x-text="catalogModels.length"></strong></span>
                   <span>已开放：<strong class="num" x-text="(config.model_catalog.enabled_models || []).length"></strong></span>
                   <span x-show="modelCatalog?.last_synced_at">上次同步：<strong class="num" x-text="$short(modelCatalog?.last_synced_at)"></strong></span>
                 </div>
@@ -2260,34 +2260,41 @@
               </div>
               <div class="setting-row setting-row-block">
                 <div class="row row-between row-wrap">
-                  <div class="setting-text"><div class="setting-name">开放图片模型清单</div><p class="setting-desc">勾选需要通过 /v1/models 对外开放的标准图片模型；是否超分请在「密钥 → 分组管理」中按分组绑定密钥控制。</p></div>
+                  <div class="setting-text"><div class="setting-name">开放图片模型清单</div><p class="setting-desc">勾选需要通过 /v1/models 对外开放的图片模型，支持手动添加自定义模型；线路与超分策略请在「密钥 → 分组管理」中统一控制。</p></div>
                   <div class="row row-xs">
                     <button type="button" class="btn btn-ghost btn-sm" @click="selectAllModels()">全选</button>
                     <button type="button" class="btn btn-ghost btn-sm" @click="selectRecommendedModels()">默认推荐</button>
                     <button type="button" class="btn btn-ghost btn-sm" @click="clearSelectedModels()">清空</button>
                   </div>
                 </div>
+                <div class="row row-xs row-wrap">
+                  <input class="input input-sm mono" x-model="customModelId" placeholder="手动添加模型 ID（如 gpt-image-3）" @keydown.enter.prevent="addCustomModel()">
+                  <input class="input input-sm" x-model="customModelName" placeholder="展示名称（可选）" @keydown.enter.prevent="addCustomModel()">
+                  <button type="button" class="btn btn-sm" @click="addCustomModel()"><ui-icon name="plus" class="icon-sm"></ui-icon>添加模型</button>
+                </div>
                 <div class="table-wrap">
                   <table class="table table-sm">
                     <thead>
-                      <tr><th>开放</th><th>模型 ID</th><th>展示名称</th><th>线路能力</th><th>来源</th></tr>
+                      <tr><th>开放</th><th>模型 ID</th><th>展示名称</th><th>来源</th><th class="text-right">操作</th></tr>
                     </thead>
                     <tbody>
-                      <template x-for="m in (modelCatalog?.models || [])" :key="m.id">
+                      <template x-for="m in catalogModels" :key="m.id">
                         <tr>
                           <td><input type="checkbox" class="checkbox checkbox-sm" :checked="isModelEnabled(m.id)" @change="toggleEnabledModel(m.id, $event.target.checked)" :aria-label="'开放 ' + m.id"></td>
                           <td><span class="mono copyable" title="点击复制" x-text="m.id" @click="$copy(m.id)"></span></td>
                           <td x-text="m.display_name || m.id"></td>
-                          <td>
-                            <span class="badge badge-sm badge-soft" :class="m.requires_codex ? 'badge-info' : ''" x-text="m.requires_codex ? 'Codex 直调' : (m.uses_codex_direct ? 'Codex 直调 / Web' : 'Web / Codex')"></span>
-                          </td>
                           <td><span class="badge badge-sm badge-soft" x-text="{ remote: '远程', cache: '缓存', builtin: '内置', custom: '自定义' }[m.source] || m.source"></span></td>
+                          <td class="text-right">
+                            <button type="button" class="btn btn-ghost btn-sm btn-square tooltip tooltip-left" x-show="m.source === 'custom'" data-tip="移除模型" :aria-label="'移除 ' + m.id" @click="removeCustomModel(m.id)">
+                              <ui-icon name="trash-2" class="icon-sm"></ui-icon>
+                            </button>
+                          </td>
                         </tr>
                       </template>
                     </tbody>
                   </table>
                 </div>
-                <div class="empty" x-show="!modelCatalog || !(modelCatalog.models || []).length"><ui-icon name="list-tree"></ui-icon><span>暂无模型数据，请点击「同步模型库」</span></div>
+                <div class="empty" x-show="!catalogModels.length"><ui-icon name="list-tree"></ui-icon><span>暂无模型数据，请点击「同步模型库」或手动添加模型</span></div>
               </div>
               <div class="setting-row setting-row-block">
                 <div class="setting-text"><div class="setting-name">对外 /v1/models 预览</div><p class="setting-desc">保存后，sub2api-terra 等下游客户端通过 GET /v1/models 同步到的模型列表。</p></div>

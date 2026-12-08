@@ -43,10 +43,10 @@ func DefaultImageModels() []ImageModelSpec {
 		{ModelID: "gpt-image-1", BaseModel: "gpt-image-1", UpstreamModel: "gpt-image-1", DisplayName: "GPT Image 1", Created: 1733875200, Mode: "standard", Resolution: "1k", AllowDowngrade: true},
 		{ModelID: "gpt-image-1.5", BaseModel: "gpt-image-1.5", UpstreamModel: "gpt-image-1.5", DisplayName: "GPT Image 1.5", Created: 1735689600, Mode: "standard", Resolution: "1k", AllowDowngrade: true},
 		{ModelID: "gpt-image-2", BaseModel: "gpt-image-2", UpstreamModel: "gpt-image-2", DisplayName: "GPT Image 2", Created: 1738368000, Mode: "standard", Resolution: "1k", AllowDowngrade: true},
-		{ModelID: "gpt-image-2.5-flare", BaseModel: "gpt-image-2.5-flare", UpstreamModel: "gpt-image-2.5-flare", DisplayName: "GPT Image 2.5 Flare", Created: 1788825600, Mode: "standard", Resolution: "1k", RequireCodex: true, AllowDowngrade: false},
-		{ModelID: "gpt-image-2.5-sunburst", BaseModel: "gpt-image-2.5-sunburst", UpstreamModel: "gpt-image-2.5-sunburst", DisplayName: "GPT Image 2.5 Sunburst", Created: 1788825600, Mode: "standard", Resolution: "1k", RequireCodex: true, AllowDowngrade: false},
-		{ModelID: "gpt-image-2.6-flare", BaseModel: "gpt-image-2.6-flare", UpstreamModel: "gpt-image-2.6-flare", DisplayName: "GPT Image 2.6 Flare", Created: 1793750400, Mode: "standard", Resolution: "1k", RequireCodex: true, AllowDowngrade: false},
-		{ModelID: "gpt-image-2.6-sunburst", BaseModel: "gpt-image-2.6-sunburst", UpstreamModel: "gpt-image-2.6-sunburst", DisplayName: "GPT Image 2.6 Sunburst", Created: 1793750400, Mode: "standard", Resolution: "1k", RequireCodex: true, AllowDowngrade: false},
+		{ModelID: "gpt-image-2.5-flare", BaseModel: "gpt-image-2.5-flare", UpstreamModel: "gpt-image-2.5-flare", DisplayName: "GPT Image 2.5 Flare", Created: 1788825600, Mode: "standard", Resolution: "1k", AllowDowngrade: true},
+		{ModelID: "gpt-image-2.5-sunburst", BaseModel: "gpt-image-2.5-sunburst", UpstreamModel: "gpt-image-2.5-sunburst", DisplayName: "GPT Image 2.5 Sunburst", Created: 1788825600, Mode: "standard", Resolution: "1k", AllowDowngrade: true},
+		{ModelID: "gpt-image-2.6-flare", BaseModel: "gpt-image-2.6-flare", UpstreamModel: "gpt-image-2.6-flare", DisplayName: "GPT Image 2.6 Flare", Created: 1793750400, Mode: "standard", Resolution: "1k", AllowDowngrade: true},
+		{ModelID: "gpt-image-2.6-sunburst", BaseModel: "gpt-image-2.6-sunburst", UpstreamModel: "gpt-image-2.6-sunburst", DisplayName: "GPT Image 2.6 Sunburst", Created: 1793750400, Mode: "standard", Resolution: "1k", AllowDowngrade: true},
 	}
 }
 
@@ -95,17 +95,12 @@ func ImageModelIDs(base string) []ImageModelSpec {
 	return DefaultImageModels()
 }
 
-// ResolveGroupImageSpec parses the requested image model and applies the bound key group's image_mode.
-// Group image_mode controls whether standard requests use native output or super-resolution without
-// encoding upscale flags into model names.
-func ResolveGroupImageSpec(base string, model string, resolutionHint string, size string, groupImageMode string) (ImageModelSpec, bool) {
-	spec, ok := ParseImageModelSpec(base, model, resolutionHint)
-	if !ok {
-		return ImageModelSpec{}, false
-	}
+// ApplyGroupImageMode applies the bound key group's image_mode policy (native / upscale_auto / upscale_2k / upscale_4k)
+// to a resolved standard ImageModelSpec.
+func ApplyGroupImageMode(spec ImageModelSpec, resolutionHint string, size string, groupImageMode string) ImageModelSpec {
 	// If the caller already explicitly requested upscale/native via suffix or resolutionHint, keep it.
 	if spec.Mode != "standard" {
-		return spec, true
+		return spec
 	}
 	switch NormalizeGroupImageMode(groupImageMode) {
 	case "upscale_2k":
@@ -128,7 +123,18 @@ func ResolveGroupImageSpec(base string, model string, resolutionHint string, siz
 			spec.AllowDowngrade = false
 		}
 	}
-	return spec, true
+	return spec
+}
+
+// ResolveGroupImageSpec parses the requested image model and applies the bound key group's image_mode.
+// Group image_mode controls whether standard requests use native output or super-resolution without
+// encoding upscale flags into model names.
+func ResolveGroupImageSpec(base string, model string, resolutionHint string, size string, groupImageMode string) (ImageModelSpec, bool) {
+	spec, ok := ParseImageModelSpec(base, model, resolutionHint)
+	if !ok {
+		return ImageModelSpec{}, false
+	}
+	return ApplyGroupImageMode(spec, resolutionHint, size, groupImageMode), true
 }
 
 func inferRequestedResolutionTier(size string, resolutionHint string) string {
@@ -163,10 +169,6 @@ func inferRequestedResolutionTier(size string, resolutionHint string) string {
 		}
 	}
 	return "1k"
-}
-
-func requiresCodexDirectModel(core string) bool {
-	return strings.Contains(core, "-flare") || strings.Contains(core, "-sunburst")
 }
 
 // ParseImageModelSpec resolves a requested model ID (and optional resolution hint) into an ImageModelSpec.
@@ -269,9 +271,6 @@ func ParseImageModelSpec(base string, model string, resolutionHint string) (Imag
 			spec.UpstreamModel = meta.UpstreamModel
 			spec.DisplayName = meta.DisplayName
 			spec.Created = meta.Created
-			if meta.RequireCodex {
-				spec.RequireCodex = true
-			}
 		}
 	} else if IsGPTImageGenerationModel(rest) {
 		spec.BaseModel = rest
@@ -279,11 +278,6 @@ func ParseImageModelSpec(base string, model string, resolutionHint string) (Imag
 		if meta, ok := defaultImageModelByID(rest); ok {
 			spec.DisplayName = meta.DisplayName
 			spec.Created = meta.Created
-			if meta.RequireCodex {
-				spec.RequireCodex = true
-			}
-		} else if requiresCodexDirectModel(rest) {
-			spec.RequireCodex = true
 		}
 	} else {
 		return ImageModelSpec{}, false

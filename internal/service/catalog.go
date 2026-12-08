@@ -54,6 +54,13 @@ func (s *CatalogService) GlobalEnabledModels(ctx context.Context, refresh bool) 
 	for _, m := range state.Models {
 		byID[strings.ToLower(m.ID)] = m
 	}
+	customByID := make(map[string]config.CustomImageModel, len(mc.CustomModels))
+	for _, cm := range mc.CustomModels {
+		id := strings.ToLower(strings.TrimSpace(cm.ID))
+		if id != "" {
+			customByID[id] = cm
+		}
+	}
 
 	var enabledIDs []string
 	if mc.Configured {
@@ -76,6 +83,17 @@ func (s *CatalogService) GlobalEnabledModels(ctx context.Context, refresh bool) 
 		}
 		seen[id] = true
 		if item, ok := byID[id]; ok {
+			if cm, ok := customByID[id]; ok && strings.TrimSpace(cm.DisplayName) != "" {
+				item.DisplayName = strings.TrimSpace(cm.DisplayName)
+			}
+			result = append(result, item)
+			continue
+		}
+		if cm, ok := customByID[id]; ok {
+			item := buildDiscoveredImageModel(id, "custom", []string{"/v1/images/generations", "/v1/images/edits"}, defaultsByID)
+			if strings.TrimSpace(cm.DisplayName) != "" {
+				item.DisplayName = strings.TrimSpace(cm.DisplayName)
+			}
 			result = append(result, item)
 			continue
 		}
@@ -115,17 +133,62 @@ func (s *CatalogService) List(ctx context.Context, refresh bool) ([]string, erro
 	return ids, nil
 }
 
+// LookupCustomModel returns a manually configured image model by ID (case-insensitive).
+func (s *CatalogService) LookupCustomModel(model string) (config.CustomImageModel, bool) {
+	if s == nil || s.config == nil {
+		return config.CustomImageModel{}, false
+	}
+	target := strings.ToLower(strings.TrimSpace(model))
+	if target == "" {
+		return config.CustomImageModel{}, false
+	}
+	mc := s.config.ModelCatalogSnapshot()
+	for _, item := range mc.CustomModels {
+		if strings.EqualFold(strings.TrimSpace(item.ID), target) {
+			return item, true
+		}
+	}
+	return config.CustomImageModel{}, false
+}
+
+// IsConfiguredImageModel reports whether model matches a manually added custom model
+// or an explicitly enabled model in model_catalog.
+func (s *CatalogService) IsConfiguredImageModel(model string) bool {
+	if s == nil || s.config == nil {
+		return false
+	}
+	target := strings.ToLower(strings.TrimSpace(model))
+	if target == "" {
+		return false
+	}
+	mc := s.config.ModelCatalogSnapshot()
+	for _, item := range mc.CustomModels {
+		if strings.EqualFold(strings.TrimSpace(item.ID), target) {
+			return true
+		}
+	}
+	for _, id := range mc.EnabledModels {
+		if strings.EqualFold(strings.TrimSpace(id), target) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsModelAllowed checks whether the caller is allowed to invoke requestedModel under global strict allowlist & group rules.
 func (s *CatalogService) IsModelAllowed(ctx context.Context, id Identity, requestedModel string) bool {
 	trimmed := strings.TrimSpace(requestedModel)
 	if trimmed == "" || strings.EqualFold(trimmed, "auto") {
 		return true
 	}
-	spec, ok := ParseImageModelSpec(s.config.ImageModelName, trimmed, "")
-	if !ok {
+	var canonical string
+	if spec, ok := ParseImageModelSpec(s.config.ImageModelName, trimmed, ""); ok {
+		canonical = strings.ToLower(strings.TrimSpace(spec.BaseModel))
+	} else if s.IsConfiguredImageModel(trimmed) {
+		canonical = strings.ToLower(trimmed)
+	} else {
 		return false
 	}
-	canonical := strings.ToLower(strings.TrimSpace(spec.BaseModel))
 	if canonical == "" {
 		canonical = strings.ToLower(trimmed)
 	}
@@ -176,16 +239,40 @@ func (s *CatalogService) AdminCatalog(ctx context.Context, refresh bool) map[str
 		enabledSet[strings.ToLower(strings.TrimSpace(id))] = true
 	}
 
-	// Include any custom enabled models not in discovered list so admins can always inspect/toggle them.
-	discovered := make([]DiscoveredImageModel, 0, len(state.Models)+len(enabledList))
+	customByID := make(map[string]config.CustomImageModel, len(mc.CustomModels))
+	for _, cm := range mc.CustomModels {
+		id := strings.ToLower(strings.TrimSpace(cm.ID))
+		if id != "" {
+			customByID[id] = cm
+		}
+	}
+
+	// Include manually added custom models and any custom enabled models not in discovered list so admins can always inspect/toggle them.
+	discovered := make([]DiscoveredImageModel, 0, len(state.Models)+len(mc.CustomModels)+len(enabledList))
 	seen := make(map[string]bool, len(state.Models))
 	for _, m := range state.Models {
+		lower := strings.ToLower(m.ID)
+		if cm, ok := customByID[lower]; ok && strings.TrimSpace(cm.DisplayName) != "" {
+			m.DisplayName = strings.TrimSpace(cm.DisplayName)
+		}
 		discovered = append(discovered, m)
-		seen[strings.ToLower(m.ID)] = true
+		seen[lower] = true
 	}
 	defaultsByID := map[string]ImageModelSpec{}
 	for _, spec := range DefaultImageModels() {
 		defaultsByID[spec.ModelID] = spec
+	}
+	for _, cm := range mc.CustomModels {
+		lower := strings.ToLower(strings.TrimSpace(cm.ID))
+		if lower == "" || seen[lower] {
+			continue
+		}
+		item := buildDiscoveredImageModel(lower, "custom", []string{"/v1/images/generations", "/v1/images/edits"}, defaultsByID)
+		if strings.TrimSpace(cm.DisplayName) != "" {
+			item.DisplayName = strings.TrimSpace(cm.DisplayName)
+		}
+		discovered = append(discovered, item)
+		seen[lower] = true
 	}
 	for _, id := range enabledList {
 		lower := strings.ToLower(strings.TrimSpace(id))
@@ -201,8 +288,6 @@ func (s *CatalogService) AdminCatalog(ctx context.Context, refresh bool) map[str
 			"id":                  m.ID,
 			"display_name":        m.DisplayName,
 			"created":             m.Created,
-			"requires_codex":      m.RequiresCodex,
-			"uses_codex_direct":   m.UsesCodexDirect,
 			"supported_endpoints": m.SupportedEndpoints,
 			"dated":               m.Dated,
 			"source":              m.Source,
