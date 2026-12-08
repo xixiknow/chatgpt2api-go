@@ -91,7 +91,17 @@ func TestProxyPoolBalancedAllocationNoCap(t *testing.T) {
 	if err != nil || len(views) != 2 {
 		t.Fatalf("expected 2 proxies, got %d err=%v", len(views), err)
 	}
-	p1, p2 := views[0].ID, views[1].ID
+	var p1, p2 string
+	for _, v := range views {
+		if v.Name == "p1" {
+			p1 = v.ID
+		} else if v.Name == "p2" {
+			p2 = v.ID
+		}
+	}
+	if p1 == "" || p2 == "" {
+		t.Fatalf("expected p1 and p2 in views: %#v", views)
+	}
 	for i := 0; i < 8; i++ {
 		email := fmt.Sprintf("u%d@example.com", i)
 		_, _, err = repo.SaveAccounts(ctx, []repository.Account{{
