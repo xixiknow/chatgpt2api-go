@@ -2875,16 +2875,17 @@ Alpine.data("settings", () => ({
       config.proxy_pool = { probe_interval_min: 10, probe_timeout_sec: 10, max_failures: 2, default_entry_proxy: "", ...(config.proxy_pool || {}) };
       config.auth_service = { base_url: "", service_token: "", has_service_token: false, default_mode: "codex", workspace_policy: "auto", allow_direct: false, timeout_secs: 300, max_concurrency: 4, auto_relogin: { enabled: true, cooldown_minutes: 30, max_failures: 3, expiring_hours: 24 }, ...(config.auth_service || {}) };
       config.auth_service.auto_relogin = { enabled: true, cooldown_minutes: 30, max_failures: 3, expiring_hours: 24, ...(config.auth_service.auto_relogin || {}) };
-      this.config = config;
       this.sensitiveText = (config.security.sensitive_words || []).join("\n");
       this.saved = JSON.parse(JSON.stringify(config));
       this.results = {};
+      this.config = config;
     } catch (error) {
       toast(error.message);
     }
   },
 
   syncSensitiveWords() {
+    if (!this.config?.security) return;
     this.config.security.sensitive_words = this.sensitiveText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
   },
 
@@ -2900,14 +2901,19 @@ Alpine.data("settings", () => ({
   },
 
   isDirty(tab) {
-    return SETTING_TABS.find((item) => item.key === tab).fields.some((key) => JSON.stringify(this.config[key]) !== JSON.stringify(this.saved[key]));
+    if (!this.config || !this.saved) return false;
+    const group = SETTING_TABS.find((item) => item.key === tab);
+    if (!group) return false;
+    return group.fields.some((key) => JSON.stringify(this.config[key]) !== JSON.stringify(this.saved[key]));
   },
 
   get dirty() {
+    if (!this.config || !this.saved) return false;
     return SETTING_TABS.some((item) => this.isDirty(item.key));
   },
 
   undo() {
+    if (!this.saved) return;
     this.config = JSON.parse(JSON.stringify(this.saved));
     this.sensitiveText = (this.config.security?.sensitive_words || []).join("\n");
     this.customModelId = "";
@@ -2916,11 +2922,21 @@ Alpine.data("settings", () => ({
   },
 
   async save() {
+    if (!this.config || !this.saved) return;
     const fields = SETTING_TABS.filter((item) => this.isDirty(item.key)).flatMap((item) => item.fields);
     if (!fields.length) return;
     const { config } = await api("/api/settings", { method: "POST", body: Object.fromEntries(fields.map((key) => [key, this.config[key]])) });
     fields.forEach((key) => {
       if (config[key] !== undefined) {
+        if (key === "model_catalog" && config[key]) {
+          config[key] = {
+            enabled_models: [],
+            custom_models: [],
+            ...config[key],
+          };
+          if (!Array.isArray(config[key].enabled_models)) config[key].enabled_models = [];
+          if (!Array.isArray(config[key].custom_models)) config[key].custom_models = [];
+        }
         this.config[key] = config[key];
         this.saved[key] = JSON.parse(JSON.stringify(config[key]));
       }
@@ -2996,6 +3012,7 @@ Alpine.data("settings", () => ({
   },
 
   addCustomModel() {
+    if (!this.config?.model_catalog) return;
     const id = String(this.customModelId || "").trim().toLowerCase();
     const displayName = String(this.customModelName || "").trim();
     if (!id) {
@@ -3020,6 +3037,7 @@ Alpine.data("settings", () => ({
   },
 
   removeCustomModel(id) {
+    if (!this.config?.model_catalog) return;
     const target = String(id || "").trim().toLowerCase();
     if (!target) return;
     this.config.model_catalog.custom_models = (this.config.model_catalog.custom_models || []).filter(
@@ -3035,21 +3053,25 @@ Alpine.data("settings", () => ({
   },
 
   toggleEnabledModel(id, checked) {
+    if (!this.config?.model_catalog) return;
     const current = [...(this.config.model_catalog.enabled_models || [])];
     const next = checked ? [...new Set([...current, id])] : current.filter((item) => item !== id);
     this.config.model_catalog.enabled_models = next;
   },
 
   selectAllModels() {
+    if (!this.config?.model_catalog) return;
     this.config.model_catalog.enabled_models = this.catalogModels.map((m) => m.id);
   },
 
   selectRecommendedModels() {
+    if (!this.config?.model_catalog) return;
     const known = new Set(this.catalogModels.map((m) => m.id));
     this.config.model_catalog.enabled_models = RECOMMENDED_IMAGE_MODELS.filter((id) => !known.size || known.has(id));
   },
 
   clearSelectedModels() {
+    if (!this.config?.model_catalog) return;
     this.config.model_catalog.enabled_models = [];
   },
 
