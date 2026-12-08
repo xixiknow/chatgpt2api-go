@@ -27,16 +27,37 @@ type Clearance struct {
 }
 
 type ProxyService struct {
-	config    *config.Config
-	mu        sync.RWMutex
-	clearance map[string]Clearance
-	clientMu  sync.Mutex
-	clients   map[string]*http.Client
-	tlsClient map[string]tls_client.HttpClient
+	config       *config.Config
+	mu           sync.RWMutex
+	clearance    map[string]Clearance
+	clientMu     sync.Mutex
+	clients      map[string]*http.Client
+	tlsClient    map[string]tls_client.HttpClient
+	poolResolver func(proxyID string) (string, bool)
 }
 
 func NewProxyService(config *config.Config) *ProxyService {
 	return &ProxyService{config: config, clearance: map[string]Clearance{}, clients: map[string]*http.Client{}, tlsClient: map[string]tls_client.HttpClient{}}
+}
+
+func (s *ProxyService) SetPoolResolver(fn func(proxyID string) (string, bool)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.poolResolver = fn
+}
+
+func (s *ProxyService) ResolveAccountProxy(proxyID string, fallbackProxy string) string {
+	if strings.TrimSpace(proxyID) != "" {
+		s.mu.RLock()
+		resolver := s.poolResolver
+		s.mu.RUnlock()
+		if resolver != nil {
+			if urlStr, ok := resolver(proxyID); ok && urlStr != "" {
+				return urlStr
+			}
+		}
+	}
+	return fallbackProxy
 }
 
 func (s *ProxyService) Client(accountProxy string, resource bool, upstream bool) *http.Client {

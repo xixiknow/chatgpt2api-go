@@ -769,6 +769,7 @@
                       <div class="row row-xs">
                         <button type="button" class="btn btn-ghost btn-xs btn-square tooltip" data-tip="复制 Token" @click="$copy(item.access_token)"><ui-icon name="copy" class="icon-sm"></ui-icon></button>
                         <button type="button" class="btn btn-ghost btn-xs btn-square tooltip" data-tip="详情" @click="detail = item; detailTab = 'info'"><ui-icon name="eye" class="icon-sm"></ui-icon></button>
+                        <button type="button" class="btn btn-ghost btn-xs btn-square tooltip" data-tip="重新登录" x-show="item.has_credentials" :disabled="busy === 'relogin:' + item.email" @click="reloginAccount(item)"><ui-icon name="rotate-ccw" class="icon-sm" :class="{ spin: busy === 'relogin:' + item.email }"></ui-icon></button>
                         <button type="button" class="btn btn-ghost btn-xs btn-square tooltip" data-tip="刷新额度" :disabled="busy === 'quota' || busy === item.access_token" @click="refreshQuota(item)"><ui-icon name="refresh-cw" class="icon-sm" :class="{ spin: busy === item.access_token }"></ui-icon></button>
                         <button type="button" class="btn btn-ghost btn-xs btn-square tooltip" data-tip="编辑" @click="openEdit(item)"><ui-icon name="pencil" class="icon-sm"></ui-icon></button>
                         <button type="button" class="btn btn-ghost btn-xs btn-square tooltip text-danger" data-tip="删除" @click="remove([item.access_token], '删除这个账号')"><ui-icon name="trash-2" class="icon-sm"></ui-icon></button>
@@ -792,7 +793,13 @@
                     <template x-for="item in items" :key="item.access_token">
                       <tr>
                         <td class="col-check"><input type="checkbox" class="checkbox checkbox-sm" aria-label="选择" :value="item.access_token" x-model="selected"></td>
-                        <td class="text-strong" x-text="item.email || '—'"></td>
+                        <td class="text-strong">
+                          <div class="row row-xs">
+                            <span x-text="item.email || '—'"></span>
+                            <span class="badge badge-xs badge-soft badge-warning tooltip" x-show="item.relogin_paused_reason" :data-tip="item.relogin_paused_reason">重登已暂停</span>
+                          </div>
+                          <div class="text-xs text-muted" x-show="item.proxy_name || item.proxy" x-text="item.proxy_name || item.proxy"></div>
+                        </td>
                         <td class="text-center"><span class="badge badge-sm badge-soft badge-info" x-text="item.type"></span></td>
                         <td class="text-center"><span class="row row-xs row-center"><span class="badge badge-sm badge-soft" x-show="item.is_codex">Codex</span><span class="badge badge-sm badge-soft">Web</span></span></td>
                         <td class="text-center"><span class="badge badge-sm badge-soft" :class="statuses[item.status]" x-text="item.status"></span></td>
@@ -801,6 +808,7 @@
                         <td class="text-center num text-muted nowrap" x-text="$time(item.created_at)"></td>
                         <td class="col-actions">
                           <button type="button" class="btn btn-ghost btn-sm btn-square tooltip" data-tip="详情" aria-label="详情" @click="detail = item; detailTab = 'info'"><ui-icon name="eye" class="icon-sm"></ui-icon></button>
+                          <button type="button" class="btn btn-ghost btn-sm btn-square tooltip" data-tip="重新登录" aria-label="重新登录" x-show="item.has_credentials" :disabled="busy === 'relogin:' + item.email" @click="reloginAccount(item)"><ui-icon name="rotate-ccw" class="icon-sm" :class="{ spin: busy === 'relogin:' + item.email }"></ui-icon></button>
                           <button type="button" class="btn btn-ghost btn-sm btn-square tooltip" data-tip="刷新额度" aria-label="刷新额度" :disabled="busy === 'quota' || busy === item.access_token" @click="refreshQuota(item)"><ui-icon name="refresh-cw" class="icon-sm" :class="{ spin: busy === item.access_token }"></ui-icon></button>
                           <button type="button" class="btn btn-ghost btn-sm btn-square tooltip" data-tip="编辑" aria-label="编辑" @click="openEdit(item)"><ui-icon name="pencil" class="icon-sm"></ui-icon></button>
                           <button type="button" class="btn btn-ghost btn-sm btn-square tooltip text-danger" data-tip="删除" aria-label="删除" @click="remove([item.access_token], '删除这个账号')"><ui-icon name="trash-2" class="icon-sm"></ui-icon></button>
@@ -907,7 +915,14 @@
                 <dt>类型</dt><dd><span class="badge badge-sm badge-soft badge-info" x-text="detail.type"></span></dd>
                 <dt>线路</dt><dd class="row row-xs"><span class="badge badge-sm badge-soft" x-show="detail.is_codex">Codex</span><span class="badge badge-sm badge-soft">Web</span></dd>
                 <dt>状态</dt><dd><span class="badge badge-sm badge-soft" :class="statuses[detail.status]" x-text="detail.status"></span></dd>
-                <dt>账号代理</dt><dd x-text="detail.proxy || '使用全局代理'"></dd>
+                <dt>账号代理</dt><dd x-text="detail.proxy_name || detail.proxy || '使用全局代理'"></dd>
+                <dt>登录凭证</dt><dd class="row row-xs">
+                  <span class="badge badge-sm badge-soft" :class="detail.has_credentials ? 'badge-success' : ''" x-text="detail.has_credentials ? '已存密码（支持自动重登）' : '未存密码'"></span>
+                  <span class="badge badge-sm badge-soft badge-info" x-show="detail.has_mfa">2FA</span>
+                  <span class="badge badge-sm badge-soft" x-show="detail.auth_mode" x-text="detail.auth_mode === 'codex' ? 'Codex OAuth' : 'Web Session'"></span>
+                </dd>
+                <dt x-show="detail.relogin_paused_reason">自动重登状态</dt><dd x-show="detail.relogin_paused_reason" class="text-warning" x-text="'已暂停：' + detail.relogin_paused_reason"></dd>
+                <dt x-show="detail.last_relogin_at">最近重登</dt><dd x-show="detail.last_relogin_at" class="num" x-text="$time(detail.last_relogin_at)"></dd>
                 <dt>额度</dt><dd class="num" x-text="`剩余 ${Math.max(0, detail.remaining)} / 总计 ${Math.max(0, detail.quota)}`"></dd>
                 <dt>调用</dt><dd class="num" x-text="`成功 ${detail.success} · 失败 ${detail.fail} · 进行中 ${detail.image_inflight}`"></dd>
                 <dt>恢复时间</dt><dd class="num" x-text="$time(detail.reset_after)"></dd>
@@ -938,12 +953,41 @@
             </ui-select>
           </div>
           <div class="field">
-            <label class="field-label" for="account-proxy">账号代理<span class="tooltip field-help" data-tip="留空时使用全局代理"><ui-icon name="info" class="icon-sm"></ui-icon></span></label>
+            <span class="field-label">绑定代理池节点<span class="tooltip field-help" data-tip="优先使用代理池节点，节点更新后自动生效"><ui-icon name="info" class="icon-sm"></ui-icon></span></span>
+            <ui-select class="block" x-model="edit.proxy_id">
+              <option value="">不绑定代理池（使用自定义或全局代理）</option>
+              <template x-for="p in proxyPoolItems" :key="p.id">
+                <option :value="p.id" x-text="`${p.name || p.display_url} (${p.status === 'ok' ? '可用' : p.status === 'dead' ? '不可用' : '待检'} · 已绑 ${p.bound_count})`"></option>
+              </template>
+            </ui-select>
+          </div>
+          <div class="field" x-show="!edit.proxy_id">
+            <label class="field-label" for="account-proxy">自定义代理<span class="tooltip field-help" data-tip="留空时使用全局代理"><ui-icon name="info" class="icon-sm"></ui-icon></span></label>
             <div class="input-group">
               <input id="account-proxy" class="input input-sm mono" x-model="edit.proxy" placeholder="http://127.0.0.1:7890">
               <button type="button" class="btn btn-sm" :disabled="!edit.proxy || edit.testing" @click="testProxy()"><span class="loading loading-spinner loading-xs" x-show="edit.testing"></span><ui-icon name="plug-zap" class="icon-sm" x-show="!edit.testing"></ui-icon>测试</button>
             </div>
           </div>
+          <div class="field">
+            <span class="field-label">自动重登方式</span>
+            <ui-select class="block" x-model="edit.auth_mode">
+              <option value="">自动（跟随账号类型）</option>
+              <option value="codex">Codex OAuth（含 Refresh Token）</option>
+              <option value="session">ChatGPT Web Session</option>
+            </ui-select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="account-password">登录密码<span class="tooltip field-help" data-tip="用于过期自动重登，留空则保持原密码不变"><ui-icon name="info" class="icon-sm"></ui-icon></span></label>
+            <input id="account-password" type="password" class="input input-sm mono" x-model="edit.password" :placeholder="edit.account?.has_credentials ? '已保存密码，留空不修改' : '留空不保存'" autocomplete="new-password">
+          </div>
+          <div class="field">
+            <label class="field-label" for="account-mfa">2FA 密钥<span class="tooltip field-help" data-tip="Base32 TOTP 密钥或 otpauth:// 链接，留空不修改"><ui-icon name="info" class="icon-sm"></ui-icon></span></label>
+            <input id="account-mfa" type="password" class="input input-sm mono" x-model="edit.mfa_secret" :placeholder="edit.account?.has_mfa ? '已保存 2FA 密钥，留空不修改' : '选填，留空不保存'" autocomplete="new-password">
+          </div>
+          <label class="check-row" x-show="edit.account?.relogin_paused_reason">
+            <input type="checkbox" class="checkbox checkbox-sm" x-model="edit.clear_relogin_pause">
+            <span>解除自动重登暂停状态</span>
+          </label>
           <div class="modal-action">
             <button type="button" class="btn btn-sm" @click="edit.open = false">取消</button>
             <button type="submit" class="btn btn-sm btn-primary" :disabled="edit.saving"><span class="loading loading-spinner loading-xs" x-show="edit.saving"></span>保存</button>
@@ -953,15 +997,16 @@
       </dialog>
 
       <!-- 导入账号 -->
-      <dialog class="modal" x-effect="imp.open ? $el.showModal() : $el.close()" @close="imp.open = false">
-        <div class="modal-box vstack">
+      <dialog class="modal" x-effect="imp.open ? $el.showModal() : $el.close()" @close="closeImport()">
+        <div class="modal-box vstack" :class="{ 'modal-md': imp.method === 'credentials' }">
           <div class="row modal-title">
-            <button type="button" class="btn btn-ghost btn-sm btn-square" aria-label="返回导入方式" x-show="imp.method !== 'menu'" @click="imp.method = 'menu'"><ui-icon name="arrow-left" class="icon-sm"></ui-icon></button>
+            <button type="button" class="btn btn-ghost btn-sm btn-square" aria-label="返回导入方式" x-show="imp.method !== 'menu' && !imp.credJob" @click="imp.method = 'menu'"><ui-icon name="arrow-left" class="icon-sm"></ui-icon></button>
             <span x-text="importTitle"></span>
           </div>
 
           <div class="vstack vstack-sm" x-show="imp.method === 'menu'">
             <template x-for="option in [
+              { method: 'credentials', icon: 'shield', title: '账号密码 + 2FA 登录', text: '通过认证服务自动获取 Access Token 或 Codex 凭证，自动分配代理池节点' },
               { method: 'oauth', icon: 'log-in', title: '登录已有账号', text: '在浏览器登录 ChatGPT 账号，导入后自动续期' },
               { method: 'token', icon: 'key-round', title: 'Access Token', text: '粘贴或从 TXT 文件读取，每行一个' },
               { method: 'session', icon: 'file-json', title: 'Session JSON', text: '从 chatgpt.com 复制完整的登录信息' },
@@ -970,7 +1015,7 @@
               { method: 'cpa', icon: 'cloud', title: '从 CPA 导入', text: '从已连接的 CPA 服务选择账号' },
               { method: 'sub2api', icon: 'server-cog', title: '从 Sub2API 导入', text: '从已连接的 Sub2API 服务选择账号' },
             ]" :key="option.method">
-              <button type="button" class="option-card" @click="['cpa', 'sub2api'].includes(option.method) ? gotoSource(option.method) : imp.method = option.method">
+              <button type="button" class="option-card" @click="selectImportMethod(option.method)">
                 <ui-icon :name="option.icon"></ui-icon>
                 <span class="vstack vstack-xs grow">
                   <span class="text-strong" x-text="option.title"></span>
@@ -980,6 +1025,112 @@
               </button>
             </template>
           </div>
+
+          <template x-if="imp.method === 'credentials'">
+            <div class="vstack">
+              <div role="alert" class="alert alert-soft alert-warning" x-show="authServiceReady === false">
+                <ui-icon name="triangle-alert"></ui-icon>
+                <span class="grow">尚未配置外部认证服务地址或 Service Token，请先前往「设置 → 认证服务」完成配置。</span>
+                <button type="button" class="btn btn-xs" @click="closeImport(); $go('/settings')">前往设置</button>
+              </div>
+
+              <template x-if="!imp.credJob">
+                <div class="vstack">
+                  <div class="row row-between row-wrap">
+                    <div class="tabs tabs-box tabs-sm" role="tablist">
+                      <button type="button" role="tab" class="tab" :class="{ 'tab-active': imp.credMode === 'codex' }" @click="imp.credMode = 'codex'">Codex OAuth</button>
+                      <button type="button" role="tab" class="tab" :class="{ 'tab-active': imp.credMode === 'session' }" @click="imp.credMode = 'session'">ChatGPT Web</button>
+                    </div>
+                    <div class="tabs tabs-box tabs-sm" role="tablist">
+                      <button type="button" role="tab" class="tab" :class="{ 'tab-active': !imp.credBatch }" @click="imp.credBatch = false">单个导入</button>
+                      <button type="button" role="tab" class="tab" :class="{ 'tab-active': imp.credBatch }" @click="imp.credBatch = true">批量导入</button>
+                    </div>
+                  </div>
+
+                  <div class="grid" style="--cols: 2">
+                    <div class="field">
+                      <span class="field-label">代理分配<span class="tooltip field-help" data-tip="默认从代理池均衡分配健康节点并绑定到账号"><ui-icon name="info" class="icon-sm"></ui-icon></span></span>
+                      <ui-select class="block" x-model="imp.credProxyId">
+                        <option value="">自动从代理池分配（推荐）</option>
+                        <template x-for="p in enabledProxies" :key="p.id">
+                          <option :value="p.id" x-text="`${p.name || p.display_url} (已绑 ${p.bound_count})`"></option>
+                        </template>
+                      </ui-select>
+                    </div>
+                    <div class="field" x-show="imp.credMode === 'codex'">
+                      <span class="field-label">工作区策略</span>
+                      <ui-select class="block" x-model="imp.credPolicy">
+                        <option value="auto">自动（历史 / 组织优先）</option>
+                        <option value="prefer_organization">组织优先</option>
+                        <option value="prefer_personal">个人优先</option>
+                      </ui-select>
+                    </div>
+                  </div>
+
+                  <div class="vstack" x-show="!imp.credBatch">
+                    <div class="field">
+                      <label class="field-label" for="cred-email">邮箱</label>
+                      <input id="cred-email" type="email" class="input input-sm" x-model="imp.credEmail" placeholder="account@example.com" autocomplete="off">
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="cred-password">密码</label>
+                      <label class="input input-sm">
+                        <input id="cred-password" class="grow mono" :type="imp.credShowPass ? 'text' : 'password'" x-model="imp.credPassword" placeholder="账号密码（不会自动裁剪空格）" autocomplete="new-password">
+                        <button type="button" class="btn btn-ghost btn-xs btn-square" @click="imp.credShowPass = !imp.credShowPass" :aria-label="imp.credShowPass ? '隐藏密码' : '显示密码'"><ui-icon :name="imp.credShowPass ? 'eye-off' : 'eye'" class="icon-sm"></ui-icon></button>
+                      </label>
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="cred-mfa">2FA 密钥（选填）<span class="tooltip field-help" data-tip="支持 Base32 TOTP 密钥（自动忽略空格与等号）或 otpauth:// 链接；无 2FA 请留空"><ui-icon name="info" class="icon-sm"></ui-icon></span></label>
+                      <input id="cred-mfa" class="input input-sm mono" x-model="imp.credMfa" placeholder="JBSWY3DPEHPK3PXP 或 otpauth://..." autocomplete="off">
+                    </div>
+                  </div>
+
+                  <div class="field" x-show="imp.credBatch">
+                    <div class="row row-between">
+                      <label class="field-label" for="cred-lines">批量账号列表<span class="text-subtle num" x-text="`已识别 ${parsedCredItems.valid.length} 条${parsedCredItems.invalid ? ` · ${parsedCredItems.invalid} 行格式有误` : ''}`"></span></label>
+                      <button type="button" class="btn btn-ghost btn-xs" @click="$refs.credTxt.click()"><ui-icon name="file-text" class="icon-sm"></ui-icon>读取 TXT</button>
+                    </div>
+                    <textarea id="cred-lines" class="textarea textarea-sm mono" rows="8" x-model="imp.credLines" placeholder="每行一条：邮箱----密码----2FA（无 2FA 可省略第 3 列，支持 ---- / | / Tab / : 分隔）"></textarea>
+                    <input type="file" accept=".txt,text/plain" hidden x-ref="credTxt" @change="readCredTxt($event)">
+                  </div>
+                </div>
+              </template>
+
+              <template x-if="imp.credJob">
+                <div class="vstack">
+                  <div class="row row-between">
+                    <div class="row row-xs">
+                      <span class="badge badge-sm badge-soft" :class="credJobStatusBadge(imp.credJob.status)" x-text="credJobStatusLabel(imp.credJob.status)"></span>
+                      <span class="badge badge-sm badge-soft" x-text="imp.credJob.mode === 'codex' ? 'Codex OAuth' : 'ChatGPT Web'"></span>
+                      <span class="num text-xs text-muted" x-text="`${imp.credJob.completed} / ${imp.credJob.total}`"></span>
+                    </div>
+                    <span class="text-xs text-muted num" x-text="`成功 ${imp.credJob.succeeded} · 失败 ${imp.credJob.failed} · 取消 ${imp.credJob.canceled}`"></span>
+                  </div>
+                  <progress class="progress" :class="imp.credJob.status === 'failed' ? 'progress-error' : 'progress-neutral'" :value="imp.credJob.total ? Math.round(imp.credJob.completed / imp.credJob.total * 100) : 0" max="100"></progress>
+                  <div class="table-wrap" style="max-height: 320px; overflow-y: auto">
+                    <table class="table table-xs">
+                      <thead>
+                        <tr><th>邮箱</th><th>代理</th><th>阶段</th><th>状态</th></tr>
+                      </thead>
+                      <tbody>
+                        <template x-for="row in imp.credJob.items" :key="row.index">
+                          <tr>
+                            <td class="mono text-xs" x-text="row.email || '—'"></td>
+                            <td class="text-xs text-muted" x-text="row.proxy_name || '—'"></td>
+                            <td class="text-xs" x-text="row.stage_label || row.stage"></td>
+                            <td>
+                              <span class="badge badge-xs badge-soft" :class="credItemBadge(row.status)" x-text="credItemLabel(row.status)"></span>
+                              <div class="text-xs text-danger break-all" x-show="row.error" x-text="row.error"></div>
+                            </td>
+                          </tr>
+                        </template>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </template>
+            </div>
+          </template>
 
           <template x-if="imp.method === 'oauth'">
             <div class="vstack">
@@ -1053,8 +1204,27 @@
           </template>
 
           <div class="modal-action" x-show="['oauth', 'token', 'session', 'codex'].includes(imp.method)">
-            <button type="button" class="btn btn-sm" @click="imp.open = false">取消</button>
+            <button type="button" class="btn btn-sm" @click="closeImport()">取消</button>
             <button type="button" class="btn btn-sm btn-primary" :disabled="imp.submitting || (imp.method === 'oauth' ? !imp.callback : imp.method === 'token' ? !tokenList.length : !imp[imp.method])" @click="importTyped()"><span class="loading loading-spinner loading-xs" x-show="imp.submitting"></span>导入</button>
+          </div>
+
+          <div class="modal-action" x-show="imp.method === 'credentials'">
+            <template x-if="!imp.credJob">
+              <div class="row row-xs">
+                <button type="button" class="btn btn-sm" @click="closeImport()">取消</button>
+                <button type="button" class="btn btn-sm btn-primary" :disabled="imp.submitting || !canStartCredImport" @click="startCredImport()"><span class="loading loading-spinner loading-xs" x-show="imp.submitting"></span>开始登录导入</button>
+              </div>
+            </template>
+            <template x-if="imp.credJob && imp.credJob.status === 'running'">
+              <button type="button" class="btn btn-sm btn-error btn-soft" @click="cancelCredImport()">取消任务</button>
+            </template>
+            <template x-if="imp.credJob && imp.credJob.status !== 'running'">
+              <div class="row row-xs">
+                <button type="button" class="btn btn-sm" x-show="failedCredItems.length" @click="retryFailedCredImport()">重试失败项 (<span class="num" x-text="failedCredItems.length"></span>)</button>
+                <button type="button" class="btn btn-sm" @click="imp.credJob = null">继续导入</button>
+                <button type="button" class="btn btn-sm btn-primary" @click="closeImport()">完成</button>
+              </div>
+            </template>
           </div>
         </div>
         <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
@@ -1192,6 +1362,146 @@
             <button type="button" class="btn btn-sm btn-primary" :disabled="!browser.selected.length || browser.starting" @click="startSourceImport()"><span class="loading loading-spinner loading-xs" x-show="browser.starting"></span>导入<span class="num" x-show="browser.selected.length" x-text="browser.selected.length"></span></button>
           </div>
         </div>
+        <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
+      </dialog>
+    </div>
+  </template>
+
+  <template id="page-proxies">
+    <div class="page" x-data="proxies">
+      <div class="vstack">
+        <div class="page-head">
+          <h1 class="title-page">代理池</h1>
+          <div class="row row-wrap">
+            <button type="button" class="btn btn-sm" :disabled="busy === 'test-all' || !items.length" @click="testAll()"><span class="loading loading-spinner loading-xs" x-show="busy === 'test-all'"></span><ui-icon name="plug-zap" class="icon-sm" x-show="busy !== 'test-all'"></ui-icon>全部测速</button>
+            <button type="button" class="btn btn-sm" @click="openBulk()"><ui-icon name="upload" class="icon-sm"></ui-icon>批量导入</button>
+            <button type="button" class="btn btn-sm btn-primary" @click="openForm()"><ui-icon name="plus" class="icon-sm"></ui-icon>添加代理</button>
+          </div>
+        </div>
+
+        <template x-if="summary">
+          <div class="grid" style="--cols: 4">
+            <template x-for="metric in metrics" :key="metric.label">
+              <div class="metric-tile">
+                <div class="metric-label"><span x-text="metric.label"></span><ui-icon :name="metric.icon" class="icon-sm"></ui-icon></div>
+                <div class="metric-value" x-text="$num(metric.value)"></div>
+                <div class="metric-meta" x-text="metric.meta"></div>
+              </div>
+            </template>
+          </div>
+        </template>
+
+        <section class="panel panel-flush">
+          <div class="panel-head row-wrap">
+            <div class="row row-wrap">
+              <label class="input input-sm search-input">
+                <ui-icon name="search" class="icon-sm text-subtle"></ui-icon>
+                <input type="search" placeholder="搜索名称或地址" x-model="query">
+              </label>
+              <ui-select x-model="statusFilter">
+                <option value="">全部状态</option>
+                <option value="ok">可用</option>
+                <option value="unknown">待检测</option>
+                <option value="fail">异常</option>
+                <option value="dead">不可用</option>
+              </ui-select>
+            </div>
+            <div class="row" x-show="selected.length">
+              <span class="text-muted num">已选 <span x-text="selected.length"></span> 项</span>
+              <button type="button" class="btn btn-sm btn-ghost" @click="selected = []">取消选择</button>
+              <button type="button" class="btn btn-sm btn-error btn-soft" :disabled="busy === 'delete'" @click="remove(selected, `删除所选 ${selected.length} 个代理节点`)"><ui-icon name="trash-2" class="icon-sm"></ui-icon>删除所选</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="table table-sm">
+              <thead>
+                <tr>
+                  <th class="col-check"><input type="checkbox" class="checkbox checkbox-sm" aria-label="全选" :checked="allSelected" @change="selected = $event.target.checked ? filtered.map((p) => p.id) : []"></th>
+                  <th>节点</th>
+                  <th>跳板</th>
+                  <th class="text-center">状态</th>
+                  <th class="text-center">延迟</th>
+                  <th class="text-center">已绑账号</th>
+                  <th class="text-center">启用</th>
+                  <th class="col-actions">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <template x-for="item in filtered" :key="item.id">
+                  <tr>
+                    <td class="col-check"><input type="checkbox" class="checkbox checkbox-sm" aria-label="选择" :value="item.id" x-model="selected"></td>
+                    <td>
+                      <div class="text-strong" x-text="item.name || item.display_url"></div>
+                      <div class="text-xs mono text-muted" x-show="item.name" x-text="item.display_url"></div>
+                      <div class="text-xs text-danger break-all" x-show="item.last_error" x-text="item.last_error"></div>
+                    </td>
+                    <td class="mono text-xs text-muted" x-text="item.display_entry || '单跳'"></td>
+                    <td class="text-center"><span class="badge badge-sm badge-soft" :class="statusMeta[item.status]?.[1] || ''" x-text="statusMeta[item.status]?.[0] || item.status"></span></td>
+                    <td class="text-center num nowrap" x-text="item.latency_ms ? `${item.latency_ms} ms` : '—'"></td>
+                    <td class="text-center num" x-text="$num(item.bound_count)"></td>
+                    <td class="text-center"><input type="checkbox" class="toggle toggle-sm" :checked="item.enabled" @change="toggleEnabled(item, $event.target.checked)" aria-label="启用节点"></td>
+                    <td class="col-actions">
+                      <button type="button" class="btn btn-ghost btn-sm btn-square tooltip" data-tip="测速" aria-label="测速" :disabled="busy === 'test:' + item.id" @click="testOne(item)"><ui-icon name="plug-zap" class="icon-sm" :class="{ spin: busy === 'test:' + item.id }"></ui-icon></button>
+                      <button type="button" class="btn btn-ghost btn-sm btn-square tooltip" data-tip="迁移已绑账号" aria-label="迁移已绑账号" x-show="item.bound_count > 0" @click="rebind(item)"><ui-icon name="share-2" class="icon-sm"></ui-icon></button>
+                      <button type="button" class="btn btn-ghost btn-sm btn-square tooltip" data-tip="编辑" aria-label="编辑" @click="openForm(item)"><ui-icon name="pencil" class="icon-sm"></ui-icon></button>
+                      <button type="button" class="btn btn-ghost btn-sm btn-square tooltip text-danger" data-tip="删除" aria-label="删除" @click="remove([item.id], '删除这个代理节点')"><ui-icon name="trash-2" class="icon-sm"></ui-icon></button>
+                    </td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+          </div>
+          <div class="center-fill" x-show="loading && !items.length"><span class="loading loading-spinner loading-sm"></span></div>
+          <div class="empty" x-show="!loading && !filtered.length"><ui-icon name="globe"></ui-icon><span x-text="query || statusFilter ? '没有匹配的代理节点' : '代理池中还没有节点，导入账号前请先添加代理'"></span></div>
+        </section>
+      </div>
+
+      <!-- 添加 / 编辑代理 -->
+      <dialog class="modal" x-effect="form.open ? $el.showModal() : $el.close()" @close="form.open = false">
+        <form class="modal-box vstack" @submit.prevent="saveForm()">
+          <h3 class="modal-title" x-text="form.id ? '编辑代理节点' : '添加代理节点'"></h3>
+          <div class="field">
+            <label class="field-label" for="px-name">名称（选填）</label>
+            <input id="px-name" class="input input-sm" x-model="form.name" placeholder="例如 美国住宅-01">
+          </div>
+          <div class="field">
+            <label class="field-label" for="px-url">代理地址<span class="tooltip field-help" data-tip="支持 http://、https://、socks5://、socks5h:// 或 host:port:user:pass"><ui-icon name="info" class="icon-sm"></ui-icon></span></label>
+            <input id="px-url" class="input input-sm mono" x-model="form.url" placeholder="socks5://user:pass@host:1080" required>
+          </div>
+          <div class="field">
+            <label class="field-label" for="px-entry">跳板代理（选填）<span class="tooltip field-help" data-tip="仅用于两跳链式（HTTP/HTTPS 入口 + SOCKS5 出口），留空则使用全局默认跳板或单跳"><ui-icon name="info" class="icon-sm"></ui-icon></span></label>
+            <input id="px-entry" class="input input-sm mono" x-model="form.entry_url" placeholder="http://127.0.0.1:7890">
+          </div>
+          <div class="modal-action">
+            <button type="button" class="btn btn-sm" @click="form.open = false">取消</button>
+            <button type="submit" class="btn btn-sm btn-primary" :disabled="form.saving || !form.url"><span class="loading loading-spinner loading-xs" x-show="form.saving"></span>保存</button>
+          </div>
+        </form>
+        <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
+      </dialog>
+
+      <!-- 批量导入代理 -->
+      <dialog class="modal" x-effect="bulk.open ? $el.showModal() : $el.close()" @close="bulk.open = false">
+        <form class="modal-box vstack" @submit.prevent="saveBulk()">
+          <h3 class="modal-title">批量导入代理</h3>
+          <div class="field">
+            <div class="row row-between">
+              <label class="field-label" for="px-bulk-lines">代理列表<span class="text-subtle num" x-text="`共 ${bulkLineCount} 行`"></span></label>
+              <button type="button" class="btn btn-ghost btn-xs" @click="$refs.pxTxt.click()"><ui-icon name="file-text" class="icon-sm"></ui-icon>读取 TXT</button>
+            </div>
+            <textarea id="px-bulk-lines" class="textarea textarea-sm mono" rows="8" x-model="bulk.lines" placeholder="每行一个，支持：&#10;socks5://user:pass@host:1080&#10;host:port:user:pass&#10;美国01 | socks5://user:pass@host:1080"></textarea>
+            <input type="file" accept=".txt,text/plain" hidden x-ref="pxTxt" @change="readBulkTxt($event)">
+          </div>
+          <div class="field">
+            <label class="field-label" for="px-bulk-entry">统一跳板代理（选填）</label>
+            <input id="px-bulk-entry" class="input input-sm mono" x-model="bulk.entry_url" placeholder="http://127.0.0.1:7890">
+          </div>
+          <div class="modal-action">
+            <button type="button" class="btn btn-sm" @click="bulk.open = false">取消</button>
+            <button type="submit" class="btn btn-sm btn-primary" :disabled="bulk.saving || !bulkLineCount"><span class="loading loading-spinner loading-xs" x-show="bulk.saving"></span>导入</button>
+          </div>
+        </form>
         <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
       </dialog>
     </div>
@@ -2230,6 +2540,73 @@
                     <button type="button" class="btn btn-sm" :disabled="busy || config.image_storage.mode === 'local'" @click="syncStorage()"><span class="loading loading-spinner loading-xs" x-show="busy === 'sync'"></span><ui-icon name="refresh-cw" class="icon-sm" x-show="busy !== 'sync'"></ui-icon>全量同步</button>
                   </div>
                   <span class="text-xs text-right" :class="results.storage?.ok ? 'text-success' : 'text-danger'" x-show="results.storage" x-text="results.storage?.text"></span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 认证服务 -->
+            <div x-show="tab === 'auth_service'">
+              <div role="alert" class="alert alert-soft alert-info settings-alert">
+                <ui-icon name="shield"></ui-icon>
+                <span>对接 codex-auth-service（Callback v2），支持账号 + 密码 + 2FA 获取 Codex OAuth 或 ChatGPT Web Access Token，并在过期时自动重登。代理节点请在侧栏「代理池」中统一管理。</span>
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">认证服务地址</div><p class="setting-desc">codex-auth-service 访问地址（直连访问，不经过全局代理）。</p></div>
+                <input class="input input-sm mono" x-model="config.auth_service.base_url" placeholder="http://127.0.0.1:8788" @input="results.auth_service = null">
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">Service Token</div><p class="setting-desc" x-text="config.auth_service.has_service_token ? '已保存密钥，留空保存不会清除。' : 'Authorization: Bearer 鉴权密钥。'"></p></div>
+                <input type="password" class="input input-sm mono" x-model="config.auth_service.service_token" autocomplete="new-password" placeholder="service-token">
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">默认登录模式</div><p class="setting-desc">Codex OAuth 可换取 Refresh Token 并支持 Codex 线路；ChatGPT Web 仅获取 Web Access Token。</p></div>
+                <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in authModes"><button type="button" class="tab" :class="{ 'tab-active': config.auth_service.default_mode === value }" @click="config.auth_service.default_mode = value" x-text="label"></button></template></div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">Codex 工作区策略</div><p class="setting-desc">账号存在多个工作区时的默认选择偏好。</p></div>
+                <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in workspacePolicies"><button type="button" class="tab" :class="{ 'tab-active': config.auth_service.workspace_policy === value }" @click="config.auth_service.workspace_policy = value" x-text="label"></button></template></div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">单次超时与最大并发</div><p class="setting-desc">超时范围 95–540 秒；并发上限建议不超过认证服务的 AUTH_MAX_CONCURRENCY。</p></div>
+                <div class="row row-xs">
+                  <label class="input input-sm"><input type="number" min="95" max="540" x-model.number="config.auth_service.timeout_secs"><span class="text-subtle">秒</span></label>
+                  <label class="input input-sm"><input type="number" min="1" max="512" x-model.number="config.auth_service.max_concurrency"><span class="text-subtle">路</span></label>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">无代理时允许直连</div><p class="setting-desc">仅在代理池为空且认证服务开启 AUTH_ALLOW_DIRECT=true 时生效。</p></div>
+                <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in onOff"><button type="button" class="tab" :class="{ 'tab-active': config.auth_service.allow_direct === value }" @click="config.auth_service.allow_direct = value" x-text="label"></button></template></div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">默认两跳跳板代理</div><p class="setting-desc">选填 HTTP/HTTPS 代理，自动与代理池内 SOCKS5 节点组装两跳链式（entry → exit）。</p></div>
+                <input class="input input-sm mono" x-model="config.proxy_pool.default_entry_proxy" placeholder="http://127.0.0.1:7890">
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">代理池定时探测与失败阈值</div><p class="setting-desc">探测间隔设 0 表示仅手动探测；连续失败达到阈值自动标不可用。</p></div>
+                <div class="row row-xs">
+                  <label class="input input-sm"><input type="number" min="0" x-model.number="config.proxy_pool.probe_interval_min"><span class="text-subtle">分钟</span></label>
+                  <label class="input input-sm"><input type="number" min="1" max="20" x-model.number="config.proxy_pool.max_failures"><span class="text-subtle">次</span></label>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">过期自动重登</div><p class="setting-desc">Web Session 临期或 401、Codex Refresh Token 失效时自动用已保存凭证重登。</p></div>
+                <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in onOff"><button type="button" class="tab" :class="{ 'tab-active': config.auth_service.auto_relogin.enabled === value }" @click="config.auth_service.auto_relogin.enabled = value" x-text="label"></button></template></div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">自动重登守卫</div><p class="setting-desc">失败冷却间隔、连续失败暂停阈值，以及临期提前重登窗口。</p></div>
+                <div class="row row-xs row-wrap">
+                  <label class="input input-sm"><span class="text-subtle">冷却</span><input type="number" min="1" x-model.number="config.auth_service.auto_relogin.cooldown_minutes"><span class="text-subtle">分</span></label>
+                  <label class="input input-sm"><span class="text-subtle">暂停</span><input type="number" min="1" max="20" x-model.number="config.auth_service.auto_relogin.max_failures"><span class="text-subtle">次</span></label>
+                  <label class="input input-sm"><span class="text-subtle">临期</span><input type="number" min="1" max="168" x-model.number="config.auth_service.auto_relogin.expiring_hours"><span class="text-subtle">小时</span></label>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">测试服务连通性</div><p class="setting-desc">先保存当前设置，再检测认证服务 /healthz 与 /readyz 状态。</p></div>
+                <div class="vstack vstack-xs">
+                  <div class="row row-end">
+                    <button type="button" class="btn btn-sm" :disabled="busy || !config.auth_service.base_url" @click="testAuthService()"><span class="loading loading-spinner loading-xs" x-show="busy === 'test-auth-service'"></span><ui-icon name="plug-zap" class="icon-sm" x-show="busy !== 'test-auth-service'"></ui-icon>测试连接</button>
+                  </div>
+                  <span class="text-xs text-right" :class="results.auth_service?.ok ? 'text-success' : 'text-danger'" x-show="results.auth_service" x-text="results.auth_service?.text"></span>
                 </div>
               </div>
             </div>

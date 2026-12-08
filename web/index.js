@@ -1354,8 +1354,14 @@ Alpine.data("accounts", () => {
     models: { open: false, loading: false, items: [] },
     detail: null,
     detailTab: "info",
-    edit: { open: false, account: null, status: "", proxy: "", saving: false, testing: false },
-    imp: { open: false, method: "menu", tokens: "", session: "", codex: "", email: "", oauth: null, callback: "", starting: false, submitting: false },
+    edit: { open: false, account: null, status: "", proxy: "", proxy_id: "", password: "", mfa_secret: "", auth_mode: "", clear_relogin_pause: false, saving: false, testing: false },
+    imp: {
+      open: false, method: "menu", tokens: "", session: "", codex: "", email: "", oauth: null, callback: "", starting: false, submitting: false,
+      credMode: "codex", credPolicy: "auto", credProxyId: "", credBatch: false, credEmail: "", credPassword: "", credShowPass: false, credMfa: "", credLines: "", credJob: null, credLastItems: [],
+    },
+    proxyPoolItems: [],
+    authServiceReady: null,
+    authServiceDefaults: { default_mode: "codex", workspace_policy: "auto" },
 
     pools: null,
     servers: null,
@@ -1476,8 +1482,64 @@ Alpine.data("accounts", () => {
       }
     },
 
-    openEdit(account) {
-      this.edit = { open: true, account, status: account.status, proxy: account.proxy, saving: false, testing: false };
+    async openEdit(account) {
+      this.edit = {
+        open: true,
+        account,
+        status: account.status,
+        proxy: account.proxy || "",
+        proxy_id: account.proxy_id || "",
+        password: "",
+        mfa_secret: "",
+        auth_mode: account.auth_mode || "",
+        clear_relogin_pause: false,
+        saving: false,
+        testing: false,
+      };
+      this.loadProxyPool();
+    },
+
+    async loadProxyPool() {
+      try {
+        const res = await api("/api/proxies");
+        this.proxyPoolItems = res.items || [];
+      } catch {
+        this.proxyPoolItems = [];
+      }
+    },
+
+    async loadAuthServiceMeta() {
+      try {
+        const { config } = await api("/api/settings");
+        const as = config?.auth_service || {};
+        this.authServiceReady = Boolean(as.base_url && as.has_service_token);
+        this.authServiceDefaults = {
+          default_mode: as.default_mode || "codex",
+          workspace_policy: as.workspace_policy || "auto",
+        };
+      } catch {
+        this.authServiceReady = null;
+      }
+    },
+
+    get enabledProxies() {
+      return (this.proxyPoolItems || []).filter((p) => p.enabled && p.status !== "dead");
+    },
+
+    async reloginAccount(account) {
+      if (!account?.email) return;
+      const key = "relogin:" + account.email;
+      this.busy = key;
+      try {
+        await api("/api/accounts/relogin", { method: "POST", body: { email: account.email } });
+        toast(`${account.email} 重新登录成功`, "info");
+        await this.loadAccounts();
+      } catch (error) {
+        toast(`重新登录失败：${error.message}`);
+        await this.loadAccounts();
+      } finally {
+        this.busy = "";
+      }
     },
 
     async testProxy() {
@@ -1495,7 +1557,17 @@ Alpine.data("accounts", () => {
     async saveEdit() {
       this.edit.saving = true;
       try {
-        await api("/api/accounts/update", { method: "POST", body: { access_token: this.edit.account.access_token, status: this.edit.status, proxy: this.edit.proxy } });
+        const body = {
+          access_token: this.edit.account.access_token,
+          status: this.edit.status,
+          proxy: this.edit.proxy,
+          proxy_id: this.edit.proxy_id,
+          auth_mode: this.edit.auth_mode,
+          clear_relogin_pause: this.edit.clear_relogin_pause,
+        };
+        if (this.edit.password !== "") body.password = this.edit.password;
+        if (this.edit.mfa_secret !== "") body.mfa_secret = this.edit.mfa_secret;
+        await api("/api/accounts/update", { method: "POST", body });
         this.edit.open = false;
         await this.loadAccounts();
       } catch (error) {
@@ -1507,7 +1579,7 @@ Alpine.data("accounts", () => {
 
     /* ---------- 导入 ---------- */
     get importTitle() {
-      return { menu: "导入账号", oauth: "登录已有账号", token: "导入 Access Token", session: "导入 Session JSON", codex: "导入 Codex 认证 JSON", files: "导入账号 JSON 文件" }[this.imp.method];
+      return { menu: "导入账号", credentials: "账号密码 + 2FA 登录", oauth: "登录已有账号", token: "导入 Access Token", session: "导入 Session JSON", codex: "导入 Codex 认证 JSON", files: "导入账号 JSON 文件" }[this.imp.method];
     },
 
     get tokenList() {
@@ -1515,7 +1587,151 @@ Alpine.data("accounts", () => {
     },
 
     openImport() {
-      this.imp = { open: true, method: "menu", tokens: "", session: "", codex: "", email: "", oauth: null, callback: "", starting: false, submitting: false };
+      clearTimeout(timers.credJob);
+      this.imp = {
+        open: true, method: "menu", tokens: "", session: "", codex: "", email: "", oauth: null, callback: "", starting: false, submitting: false,
+        credMode: this.authServiceDefaults.default_mode || "codex",
+        credPolicy: this.authServiceDefaults.workspace_policy || "auto",
+        credProxyId: "", credBatch: false, credEmail: "", credPassword: "", credShowPass: false, credMfa: "", credLines: "", credJob: null, credLastItems: [],
+      };
+    },
+
+    closeImport() {
+      clearTimeout(timers.credJob);
+      this.imp.open = false;
+      this.imp.credPassword = "";
+      this.imp.credMfa = "";
+      this.imp.credLines = "";
+      this.imp.credLastItems = [];
+    },
+
+    async selectImportMethod(method) {
+      if (["cpa", "sub2api"].includes(method)) return this.gotoSource(method);
+      this.imp.method = method;
+      if (method === "credentials") {
+        await Promise.all([this.loadProxyPool(), this.loadAuthServiceMeta()]);
+        this.imp.credMode = this.authServiceDefaults.default_mode || "codex";
+        this.imp.credPolicy = this.authServiceDefaults.workspace_policy || "auto";
+      }
+    },
+
+    get parsedCredItems() {
+      const valid = [];
+      let invalid = 0;
+      for (const rawLine of (this.imp.credLines || "").split(/\r?\n/)) {
+        if (!rawLine.trim() || rawLine.trim().startsWith("#")) continue;
+        let parts;
+        if (rawLine.includes("----")) parts = rawLine.split("----");
+        else if (rawLine.includes("\t")) parts = rawLine.split("\t");
+        else if (rawLine.includes("|")) parts = rawLine.split("|");
+        else {
+          const first = rawLine.indexOf(":");
+          if (first < 0) { invalid++; continue; }
+          const rest = rawLine.slice(first + 1);
+          const second = rest.indexOf(":");
+          parts = second >= 0 ? [rawLine.slice(0, first), rest.slice(0, second), rest.slice(second + 1)] : [rawLine.slice(0, first), rest];
+        }
+        const email = (parts[0] || "").trim();
+        const password = parts[1] ?? "";
+        const mfa_secret = (parts[2] || "").trim();
+        if (!email.includes("@") || !password) {
+          invalid++;
+          continue;
+        }
+        valid.push({ email, password, mfa_secret });
+      }
+      return { valid, invalid };
+    },
+
+    get canStartCredImport() {
+      if (this.imp.credBatch) return this.parsedCredItems.valid.length > 0;
+      return Boolean(this.imp.credEmail.trim().includes("@") && this.imp.credPassword);
+    },
+
+    get failedCredItems() {
+      if (!this.imp.credJob || !this.imp.credLastItems.length) return [];
+      return this.imp.credJob.items
+        .filter((row) => row.status === "failed" || row.status === "canceled")
+        .map((row) => this.imp.credLastItems[row.index])
+        .filter(Boolean);
+    },
+
+    credJobStatusLabel: (s) => ({ running: "执行中", completed: "已完成", failed: "失败", canceled: "已取消" }[s] || s),
+    credJobStatusBadge: (s) => ({ running: "badge-info", completed: "badge-success", failed: "badge-error", canceled: "badge-warning" }[s] || ""),
+    credItemLabel: (s) => ({ queued: "排队中", running: "登录中", succeeded: "已入池", failed: "失败", canceled: "已取消" }[s] || s),
+    credItemBadge: (s) => ({ queued: "", running: "badge-info", succeeded: "badge-success", failed: "badge-error", canceled: "badge-warning" }[s] || ""),
+
+    async readCredTxt(event) {
+      const file = event.target.files[0];
+      event.target.value = "";
+      if (!file) return;
+      const text = await file.text();
+      this.imp.credLines = [this.imp.credLines, text].filter(Boolean).join("\n");
+    },
+
+    async startCredImport(overrideItems = null) {
+      const items = overrideItems || (this.imp.credBatch
+        ? this.parsedCredItems.valid
+        : [{ email: this.imp.credEmail.trim(), password: this.imp.credPassword, mfa_secret: this.imp.credMfa.trim() }]);
+      if (!items.length) return;
+      this.imp.submitting = true;
+      this.imp.credLastItems = items;
+      try {
+        const { job } = await api("/api/accounts/import/credentials/jobs", {
+          method: "POST",
+          body: {
+            mode: this.imp.credMode,
+            workspace_policy: this.imp.credPolicy,
+            proxy_id: this.imp.credProxyId,
+            items,
+          },
+        });
+        this.imp.credJob = job;
+        this.pollCredJob();
+      } catch (error) {
+        toast(error.message);
+      } finally {
+        this.imp.submitting = false;
+      }
+    },
+
+    pollCredJob() {
+      clearTimeout(timers.credJob);
+      const job = this.imp.credJob;
+      if (!job || job.status !== "running") return;
+      timers.credJob = setTimeout(async () => {
+        try {
+          const res = await api(`/api/accounts/import/credentials/jobs/${job.id}`);
+          this.imp.credJob = res.job;
+          if (res.job.status === "running") {
+            this.pollCredJob();
+          } else {
+            await this.loadAccounts();
+            toast(`账密导入结束：成功 ${res.job.succeeded}，失败 ${res.job.failed}`, res.job.failed ? "error" : "info");
+          }
+        } catch (error) {
+          toast(error.message);
+        }
+      }, 1000);
+    },
+
+    async cancelCredImport() {
+      const job = this.imp.credJob;
+      if (!job) return;
+      try {
+        const res = await api(`/api/accounts/import/credentials/jobs/${job.id}`, { method: "DELETE" });
+        this.imp.credJob = res.job;
+        clearTimeout(timers.credJob);
+        await this.loadAccounts();
+      } catch (error) {
+        toast(error.message);
+      }
+    },
+
+    retryFailedCredImport() {
+      const failed = this.failedCredItems;
+      if (!failed.length) return;
+      this.startCredImport(failed);
     },
 
     gotoSource(tab) {
@@ -2370,11 +2586,208 @@ Alpine.data("logs", () => {
   };
 });
 
+/* ---------- 页面：proxies ---------- */
+Alpine.data("proxies", () => ({
+  items: [],
+  summary: null,
+  loading: true,
+  query: "",
+  statusFilter: "",
+  selected: [],
+  busy: "",
+  statusMeta: {
+    ok: ["可用", "badge-success"],
+    unknown: ["待检测", "badge-neutral"],
+    fail: ["异常", "badge-warning"],
+    dead: ["不可用", "badge-error"],
+  },
+  form: { open: false, id: "", name: "", url: "", entry_url: "", saving: false },
+  bulk: { open: false, lines: "", entry_url: "", saving: false },
+
+  init() {
+    this.load();
+  },
+
+  destroy() {},
+
+  async load() {
+    this.loading = true;
+    try {
+      const res = await api("/api/proxies");
+      this.items = res.items || [];
+      this.summary = res.summary || null;
+      this.selected = [];
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      this.loading = false;
+    }
+  },
+
+  get metrics() {
+    const s = this.summary || {};
+    return [
+      { label: "代理总数", icon: "globe", value: s.total || 0, meta: `已启用 ${s.enabled || 0}` },
+      { label: "可用节点", icon: "circle-check", value: s.healthy || 0, meta: "可参与自动分配" },
+      { label: "异常节点", icon: "triangle-alert", value: s.abnormal || 0, meta: "探测失败或不可用" },
+      { label: "已绑账号", icon: "users-round", value: s.bound || 0, meta: "均衡分配，无硬上限" },
+    ];
+  },
+
+  get filtered() {
+    const q = this.query.trim().toLowerCase();
+    return (this.items || []).filter((item) => {
+      if (this.statusFilter && item.status !== this.statusFilter) return false;
+      if (!q) return true;
+      return (item.name || "").toLowerCase().includes(q) || (item.display_url || "").toLowerCase().includes(q);
+    });
+  },
+
+  get allSelected() {
+    return this.filtered.length > 0 && this.selected.length === this.filtered.length;
+  },
+
+  get bulkLineCount() {
+    return (this.bulk.lines || "").split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith("#")).length;
+  },
+
+  openForm(item) {
+    this.form = {
+      open: true,
+      id: item?.id || "",
+      name: item?.name || "",
+      url: item?.url || "",
+      entry_url: item?.entry_url || "",
+      saving: false,
+    };
+  },
+
+  async saveForm() {
+    this.form.saving = true;
+    try {
+      if (this.form.id) {
+        await api(`/api/proxies/${this.form.id}`, {
+          method: "POST",
+          body: { name: this.form.name, url: this.form.url, entry_url: this.form.entry_url },
+        });
+      } else {
+        const res = await api("/api/proxies", {
+          method: "POST",
+          body: { items: [{ name: this.form.name, url: this.form.url, entry_url: this.form.entry_url }] },
+        });
+        if (res.errors?.length) throw new Error(res.errors[0].error);
+        if (!res.added && res.skipped) toast("该代理地址已存在，已跳过", "info");
+      }
+      this.form.open = false;
+      await this.load();
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      this.form.saving = false;
+    }
+  },
+
+  openBulk() {
+    this.bulk = { open: true, lines: "", entry_url: "", saving: false };
+  },
+
+  async readBulkTxt(event) {
+    const file = event.target.files[0];
+    event.target.value = "";
+    if (!file) return;
+    this.bulk.lines = [this.bulk.lines, await file.text()].filter(Boolean).join("\n");
+  },
+
+  async saveBulk() {
+    this.bulk.saving = true;
+    try {
+      const res = await api("/api/proxies", {
+        method: "POST",
+        body: { lines: this.bulk.lines, entry_url: this.bulk.entry_url },
+      });
+      this.bulk.open = false;
+      toast(`新增 ${res.added} 个，跳过 ${res.skipped} 个${res.errors?.length ? `，失败 ${res.errors.length} 个：${res.errors[0].error}` : ""}`, res.errors?.length ? "error" : "info");
+      await this.load();
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      this.bulk.saving = false;
+    }
+  },
+
+  async toggleEnabled(item, enabled) {
+    try {
+      await api(`/api/proxies/${item.id}`, { method: "POST", body: { enabled } });
+      await this.load();
+    } catch (error) {
+      toast(error.message);
+      await this.load();
+    }
+  },
+
+  async testOne(item) {
+    this.busy = "test:" + item.id;
+    try {
+      const res = await api(`/api/proxies/${item.id}/test`, { method: "POST", body: {} });
+      const st = res.item;
+      st.status === "ok"
+        ? toast(`节点可用，耗时 ${st.latency_ms} ms`, "info")
+        : toast(`节点探测失败：${st.last_error || st.status}`);
+      await this.load();
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      this.busy = "";
+    }
+  },
+
+  async testAll() {
+    this.busy = "test-all";
+    try {
+      await api("/api/proxies/test-all", { method: "POST", body: {} });
+      await this.load();
+      toast("全部启用节点测速完成", "info");
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      this.busy = "";
+    }
+  },
+
+  async rebind(item) {
+    if (!await confirmDialog({ title: "迁移已绑账号", text: `将该节点上绑定的 ${item.bound_count} 个账号自动重新分配到其他健康代理节点。`, ok: "确认迁移", danger: false })) return;
+    this.busy = "rebind:" + item.id;
+    try {
+      const res = await api(`/api/proxies/${item.id}/rebind`, { method: "POST", body: {} });
+      toast(`已迁移 ${res.moved} 个账号到 ${res.target_name}`, "info");
+      await this.load();
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      this.busy = "";
+    }
+  },
+
+  async remove(ids, title) {
+    if (!await confirmDialog({ title, text: "删除后已绑定该节点的账号将解除绑定，无法恢复。", ok: "删除" })) return;
+    this.busy = "delete";
+    try {
+      await api("/api/proxies", { method: "DELETE", body: { ids } });
+      await this.load();
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      this.busy = "";
+    }
+  },
+}));
+
 /* ---------- 页面：settings ---------- */
 const SETTING_TABS = [
   { key: "global", label: "全局设置", fields: ["image_model_name", "default_upstream_model_name", "default_thinking_effort", "image_codex_model", "image_codex_image_model", "global_system_prompt"] },
   { key: "models", label: "模型配置", fields: ["model_catalog"] },
   { key: "account", label: "账号维护", fields: ["refresh_account_interval_minute", "auto_remove_invalid_accounts", "auto_remove_rate_limited_accounts"] },
+  { key: "auth_service", label: "认证服务", fields: ["auth_service", "proxy_pool"] },
   { key: "image", label: "图片生成", fields: ["base_url", "image_retention_days", "cleanup_protect_gallery", "cleanup_protect_user_images", "image_poll_timeout_secs", "image_account_concurrency", "image_account_retries", "remove_conversation_after_result"] },
   { key: "upscale", label: "图片超分", fields: ["image_upscale"] },
   { key: "storage", label: "图片存储", fields: ["image_storage"] },
@@ -2406,6 +2819,8 @@ Alpine.data("settings", () => ({
   backupDetail: null,
   results: {},
   onOff: [[true, "开启"], [false, "关闭"]],
+  authModes: [["codex", "Codex OAuth"], ["session", "ChatGPT Web"]],
+  workspacePolicies: [["auto", "自动"], ["prefer_organization", "组织优先"], ["prefer_personal", "个人优先"]],
   thinking: [["auto", "自动"], ["standard", "标准"], ["extended", "扩展"], ["max", "最大"]],
   storageModes: [["local", "仅本机"], ["webdav", "仅 WebDAV"], ["both", "本机和 WebDAV"]],
   upscaleEngines: [["auto", "自动优选"], ["http", "HTTP AI"], ["cli", "本地 CLI"], ["builtin", "内置算法"]],
@@ -2451,6 +2866,9 @@ Alpine.data("settings", () => ({
       config.security.ai_review = { enabled: false, base_url: "", model: "", prompt: "", ...(config.security.ai_review || {}) };
       config.backup = { enabled: false, provider: "cloudflare_r2", prefix: "backups", interval_minutes: 360, rotation_keep: 10, encrypt: false, include: { config: true, accounts: true, api_keys: true, conversations: true, gallery: true, cdks: true, logs: false, images: false }, ...(config.backup || {}) };
       config.backup.include = { config: true, accounts: true, api_keys: true, conversations: true, gallery: true, cdks: true, logs: false, images: false, ...(config.backup.include || {}) };
+      config.proxy_pool = { probe_interval_min: 10, probe_timeout_sec: 10, max_failures: 2, default_entry_proxy: "", ...(config.proxy_pool || {}) };
+      config.auth_service = { base_url: "", service_token: "", has_service_token: false, default_mode: "codex", workspace_policy: "auto", allow_direct: false, timeout_secs: 300, max_concurrency: 4, auto_relogin: { enabled: true, cooldown_minutes: 30, max_failures: 3, expiring_hours: 24 }, ...(config.auth_service || {}) };
+      config.auth_service.auto_relogin = { enabled: true, cooldown_minutes: 30, max_failures: 3, expiring_hours: 24, ...(config.auth_service.auto_relogin || {}) };
       this.config = config;
       this.sensitiveText = (config.security.sensitive_words || []).join("\n");
       this.saved = JSON.parse(JSON.stringify(config));
@@ -2556,6 +2974,17 @@ Alpine.data("settings", () => ({
       this.results.upscale = {
         ok: result.ok,
         text: result.ok ? `超分可用：引擎 ${result.engine}，${result.input_size} → ${result.output_size}（${result.latency_ms} ms）` : `测试失败：${result.error}`,
+      };
+    });
+  },
+
+  testAuthService() {
+    this.run("test-auth-service", async () => {
+      await this.save();
+      const { result } = await api("/api/auth-service/test", { method: "POST", body: {} });
+      this.results.auth_service = {
+        ok: result.ok,
+        text: result.ok ? `服务就绪（healthz/readyz 正常，耗时 ${result.latency_ms} ms）` : `检测失败：${result.error}`,
       };
     });
   },
@@ -3137,6 +3566,7 @@ const routes = {
   "/works": { page: "works" },
   "/public-gallery": { page: "public-gallery" },
   "/accounts": { page: "accounts", role: ADMIN },
+  "/proxies": { page: "proxies", role: ADMIN },
   "/register": { page: "register", role: ADMIN },
   "/keys": { page: "keys", role: ADMIN },
   "/cdk": { page: "cdk", role: ADMIN },
@@ -3154,6 +3584,7 @@ const adminNav = [
   { group: "管理" },
   { path: "/overview", label: "概览", icon: "layout-dashboard" },
   { path: "/accounts", label: "号池", icon: "users-round" },
+  { path: "/proxies", label: "代理池", icon: "globe" },
   { path: "/register", label: "注册机", icon: "bot" },
   { path: "/keys", label: "密钥", icon: "key-round" },
   { path: "/cdk", label: "CDK", icon: "ticket" },

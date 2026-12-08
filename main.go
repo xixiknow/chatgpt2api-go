@@ -31,9 +31,12 @@ func main() {
 	defer repo.Close()
 
 	proxyService := service.NewProxyService(cfg)
+	proxyPoolService := service.NewProxyPoolService(repo, proxyService, cfg)
 	logService := service.NewLogService(repo)
 	accountService := service.NewAccountService(repo, proxyService)
 	accountService.SetLogger(logService)
+	credentialImportService := service.NewCredentialImportService(repo, accountService, proxyPoolService, logService, cfg)
+	accountService.SetReloginHook(credentialImportService.AutoReloginToken)
 	upscaleService := service.NewUpscaleService(cfg, proxyService)
 	contentFilter := service.NewContentFilter(cfg, proxyService)
 	imageService := service.NewImageService(repo, cfg)
@@ -86,7 +89,11 @@ func main() {
 	videoHandler.RegisterUserRoutes(api)
 
 	admin := engine.Group("/api", identity, handler.Admin)
-	handler.NewAccountHandler(accountService).RegisterRoutes(admin)
+	accountHandler := handler.NewAccountHandler(accountService)
+	accountHandler.SetProxyPool(proxyPoolService)
+	accountHandler.RegisterRoutes(admin)
+	handler.NewProxyPoolHandler(proxyPoolService).RegisterRoutes(admin)
+	handler.NewCredentialImportHandler(credentialImportService).RegisterRoutes(admin)
 	authHandler.RegisterRoutes(admin)
 	systemHandler.RegisterRoutes(admin)
 	handler.NewOAuthHandler(service.NewOAuthService(proxyService), accountService).RegisterRoutes(admin)
@@ -109,6 +116,7 @@ func main() {
 	repo.ResetAccountImageInflight(context.Background())
 
 	scheduler := service.NewScheduler(accountService, imageService, taskService, logService, cfg)
+	scheduler.SetProxyPool(proxyPoolService)
 	scheduler.Run(ctx)
 	backupService.StartScheduler(ctx)
 	catalogService.StartScheduler(ctx)

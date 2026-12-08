@@ -4,16 +4,24 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/basketikun/chatgpt2api/internal/repository"
 	"github.com/basketikun/chatgpt2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
-type AccountHandler struct{ service *service.AccountService }
+type AccountHandler struct {
+	service   *service.AccountService
+	proxyPool *service.ProxyPoolService
+}
 
 func NewAccountHandler(service *service.AccountService) *AccountHandler {
 	return &AccountHandler{service: service}
+}
+
+func (h *AccountHandler) SetProxyPool(pool *service.ProxyPoolService) {
+	h.proxyPool = pool
 }
 
 func (h *AccountHandler) RegisterRoutes(router *gin.RouterGroup) {
@@ -32,9 +40,13 @@ func (h *AccountHandler) list(c *gin.Context) {
 		writeError(c, http.StatusInternalServerError, err)
 		return
 	}
+	var proxyNames map[string]string
+	if h.proxyPool != nil {
+		proxyNames = h.proxyPool.ProxyNameMap(c.Request.Context())
+	}
 	responses := make([]AccountResponse, 0, len(items))
 	for _, item := range items {
-		responses = append(responses, toAccountResponse(item))
+		responses = append(responses, toAccountResponse(item, proxyNames))
 	}
 	c.JSON(http.StatusOK, gin.H{"items": responses, "total": total, "page": page, "page_size": pageSize, "types": types})
 }
@@ -87,6 +99,43 @@ func (h *AccountHandler) update(c *gin.Context) {
 	if body.Proxy != nil {
 		values["proxy"] = *body.Proxy
 	}
+	if body.ProxyID != nil {
+		values["proxy_id"] = strings.TrimSpace(*body.ProxyID)
+	}
+	if body.AuthMode != nil {
+		mode := strings.ToLower(strings.TrimSpace(*body.AuthMode))
+		if mode != "" && mode != service.AuthModeCodex && mode != service.AuthModeSession {
+			writeError(c, http.StatusBadRequest, errors.New("登录模式仅支持 codex 或 session"))
+			return
+		}
+		values["auth_mode"] = mode
+	}
+	resetReloginGuard := false
+	if body.Password != nil {
+		values["password"] = *body.Password
+		resetReloginGuard = true
+	}
+	if body.MFASecret != nil {
+		normalized, err := service.NormalizeMFASecret(*body.MFASecret)
+		if err != nil {
+			writeError(c, http.StatusBadRequest, err)
+			return
+		}
+		if normalized == nil {
+			values["mfa_secret"] = ""
+		} else {
+			values["mfa_secret"] = *normalized
+		}
+		resetReloginGuard = true
+	}
+	if body.ClearReloginPause {
+		resetReloginGuard = true
+	}
+	if resetReloginGuard {
+		values["relogin_fail_streak"] = 0
+		values["relogin_cooldown_until"] = nil
+		values["relogin_paused_reason"] = nil
+	}
 	if len(values) == 0 {
 		writeError(c, http.StatusBadRequest, errors.New("还没有检测到改动，请修改后再保存"))
 		return
@@ -100,12 +149,16 @@ func (h *AccountHandler) update(c *gin.Context) {
 		writeResult(c, nil, err)
 		return
 	}
+	var proxyNames map[string]string
+	if h.proxyPool != nil {
+		proxyNames = h.proxyPool.ProxyNameMap(c.Request.Context())
+	}
 	items, _, _, err := h.service.List(c.Request.Context(), 1, 1000000, "", "", "")
 	responses := make([]AccountResponse, 0, len(items))
 	for _, account := range items {
-		responses = append(responses, toAccountResponse(account))
+		responses = append(responses, toAccountResponse(account, proxyNames))
 	}
-	writeResult(c, gin.H{"item": toAccountResponse(item), "items": responses}, err)
+	writeResult(c, gin.H{"item": toAccountResponse(item, proxyNames), "items": responses}, err)
 }
 
 func (h *AccountHandler) refreshQuota(c *gin.Context) {
@@ -123,15 +176,42 @@ func (h *AccountHandler) refreshQuota(c *gin.Context) {
 		writeResult(c, nil, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"item": toAccountResponse(item)})
+	var proxyNames map[string]string
+	if h.proxyPool != nil {
+		proxyNames = h.proxyPool.ProxyNameMap(c.Request.Context())
+	}
+	c.JSON(http.StatusOK, gin.H{"item": toAccountResponse(item, proxyNames)})
 }
 
 func accountFromRequest(r AccountRequest) repository.Account {
 	return repository.Account{AccessToken: r.AccessToken, RefreshToken: r.RefreshToken, IDToken: r.IDToken, Email: r.Email, UserID: r.UserID, AccountID: r.AccountID, Type: r.Type, IsCodex: r.IsCodex, Status: r.Status, Quota: r.Quota, Proxy: r.Proxy, Remaining: r.Remaining, ResetAfter: r.ResetAfter, Success: r.Success, Fail: r.Fail, LastUsedAt: r.LastUsedAt, LastRefreshAt: r.LastRefreshAt, LastError: r.LastError, CreatedAt: r.CreatedAt}
 }
 
-func toAccountResponse(item repository.Account) AccountResponse {
-	return AccountResponse{AccountRequest: AccountRequest{AccessToken: item.AccessToken, RefreshToken: item.RefreshToken, IDToken: item.IDToken, Email: item.Email, UserID: item.UserID, AccountID: item.AccountID, Type: item.Type, IsCodex: item.IsCodex, Status: item.Status, Quota: item.Quota, Proxy: item.Proxy, Remaining: item.Remaining, ResetAfter: item.ResetAfter, Success: item.Success, Fail: item.Fail, LastUsedAt: item.LastUsedAt, LastRefreshAt: item.LastRefreshAt, LastError: item.LastError, CreatedAt: item.CreatedAt}, ImageInflight: item.ImageInflight}
+func toAccountResponse(item repository.Account, proxyNames map[string]string) AccountResponse {
+	proxyName := ""
+	if item.ProxyID != "" && proxyNames != nil {
+		proxyName = proxyNames[item.ProxyID]
+	}
+	return AccountResponse{
+		AccountRequest: AccountRequest{
+			AccessToken: item.AccessToken, RefreshToken: item.RefreshToken, IDToken: item.IDToken,
+			Email: item.Email, UserID: item.UserID, AccountID: item.AccountID, Type: item.Type,
+			IsCodex: item.IsCodex, Status: item.Status, Quota: item.Quota, Proxy: item.Proxy,
+			Remaining: item.Remaining, ResetAfter: item.ResetAfter, Success: item.Success,
+			Fail: item.Fail, LastUsedAt: item.LastUsedAt, LastRefreshAt: item.LastRefreshAt,
+			LastError: item.LastError, CreatedAt: item.CreatedAt,
+		},
+		ImageInflight:        item.ImageInflight,
+		ProxyID:              item.ProxyID,
+		ProxyName:            proxyName,
+		AuthMode:             item.AuthMode,
+		HasCredentials:       item.Password != "",
+		HasMFA:               item.MFASecret != "",
+		ReloginFailStreak:    item.ReloginFailStreak,
+		ReloginCooldownUntil: item.ReloginCooldownUntil,
+		ReloginPausedReason:  item.ReloginPausedReason,
+		LastReloginAt:        item.LastReloginAt,
+	}
 }
 
 func intQuery(value string, fallback int) int {
@@ -171,7 +251,16 @@ type AccountRequest struct {
 // AccountResponse is the account representation returned by the API.
 type AccountResponse struct {
 	AccountRequest
-	ImageInflight int `json:"image_inflight"`
+	ImageInflight        int     `json:"image_inflight"`
+	ProxyID              string  `json:"proxy_id"`
+	ProxyName            string  `json:"proxy_name"`
+	AuthMode             string  `json:"auth_mode"`
+	HasCredentials       bool    `json:"has_credentials"`
+	HasMFA               bool    `json:"has_mfa"`
+	ReloginFailStreak    int     `json:"relogin_fail_streak"`
+	ReloginCooldownUntil *string `json:"relogin_cooldown_until"`
+	ReloginPausedReason  *string `json:"relogin_paused_reason"`
+	LastReloginAt        *string `json:"last_relogin_at"`
 }
 
 // DeleteAccountsRequest contains the access tokens of accounts to remove.
@@ -185,9 +274,14 @@ type AccountQuotaRequest struct {
 
 // UpdateAccountRequest contains editable account fields.
 type UpdateAccountRequest struct {
-	AccessToken string  `json:"access_token" binding:"required"`
-	Type        *string `json:"type"`
-	Status      *string `json:"status"`
-	Quota       *int    `json:"quota"`
-	Proxy       *string `json:"proxy"`
+	AccessToken       string  `json:"access_token" binding:"required"`
+	Type              *string `json:"type"`
+	Status            *string `json:"status"`
+	Quota             *int    `json:"quota"`
+	Proxy             *string `json:"proxy"`
+	ProxyID           *string `json:"proxy_id"`
+	Password          *string `json:"password"`
+	MFASecret         *string `json:"mfa_secret"`
+	AuthMode          *string `json:"auth_mode"`
+	ClearReloginPause bool    `json:"clear_relogin_pause"`
 }

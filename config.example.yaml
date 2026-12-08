@@ -51,6 +51,40 @@ account:
   remove_conversation_after_result: false
 
 
+# 代理池设置（用于账号自动分配代理与健康探测）
+proxy_pool:
+  # 定时探测间隔（分钟），0 表示仅手动探测
+  probe_interval_min: 10
+  # 单次探测超时（秒）
+  probe_timeout_sec: 10
+  # 连续探测失败达到此次数后标记不可用并暂停分配
+  max_failures: 2
+  # 可选全局跳板 HTTP/HTTPS 代理，自动与池内 SOCKS5 节点组成两跳链式
+  default_entry_proxy: ""
+
+# 外部认证服务配置（codex-auth-service Callback v2，支持账密+2FA 获取 Access Token / Codex OAuth）
+auth_service:
+  # 服务地址（如 http://127.0.0.1:8788）
+  base_url: ""
+  # Service Token（Authorization: Bearer）
+  service_token: ""
+  # 默认登录模式：codex（OAuth 换票，含 refresh_token）或 session（ChatGPT Web access_token）
+  default_mode: codex
+  # Codex 工作区选择策略：auto / prefer_organization / prefer_personal
+  workspace_policy: auto
+  # 代理池无可用节点时是否允许直连（需服务端开启 AUTH_ALLOW_DIRECT=true）
+  allow_direct: false
+  # 单次登录超时（秒，95–540）
+  timeout_secs: 300
+  # 全局登录最大并发数（1–512）
+  max_concurrency: 4
+  # 自动重登守卫策略
+  auto_relogin:
+    enabled: true
+    cooldown_minutes: 30
+    max_failures: 3
+    expiring_hours: 24
+
 # 代理运行时设置
 proxy_runtime:
   # 是否启用代理运行时能力

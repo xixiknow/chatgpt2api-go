@@ -24,8 +24,10 @@ type Config struct {
 	ModelCatalog   ModelCatalogSettings `yaml:"model_catalog" json:"model_catalog"`
 	Account        AccountSettings      `yaml:"account" json:"account"`
 	Image          ImageSettings    `yaml:"image" json:"image"`
-	ProxyRuntime   ProxyRuntime     `yaml:"proxy_runtime" json:"proxy_runtime"`
-	Cache          CacheSettings    `yaml:"chat_completion_cache" json:"chat_completion_cache"`
+	ProxyRuntime   ProxyRuntime        `yaml:"proxy_runtime" json:"proxy_runtime"`
+	ProxyPool      ProxyPoolSettings   `yaml:"proxy_pool" json:"proxy_pool"`
+	AuthService    AuthServiceSettings `yaml:"auth_service" json:"auth_service"`
+	Cache          CacheSettings       `yaml:"chat_completion_cache" json:"chat_completion_cache"`
 	Security       SecuritySettings `yaml:"security" json:"security"`
 	Backup         BackupSettings   `yaml:"backup" json:"backup"`
 	MaxUploadMB    int64            `yaml:"max_upload_mb" json:"max_upload_mb"`
@@ -204,6 +206,122 @@ type ClearanceSettings struct {
 	RefreshInterval int    `yaml:"refresh_interval" json:"refresh_interval"`
 }
 
+type ProxyPoolSettings struct {
+	ProbeIntervalMinutes int    `yaml:"probe_interval_min" json:"probe_interval_min"`
+	ProbeTimeoutSeconds  int    `yaml:"probe_timeout_sec" json:"probe_timeout_sec"`
+	MaxFailures          int    `yaml:"max_failures" json:"max_failures"`
+	DefaultEntryProxy    string `yaml:"default_entry_proxy" json:"default_entry_proxy"`
+}
+
+type AutoReloginSettings struct {
+	Enabled         bool `yaml:"enabled" json:"enabled"`
+	CooldownMinutes int  `yaml:"cooldown_minutes" json:"cooldown_minutes"`
+	MaxFailures     int  `yaml:"max_failures" json:"max_failures"`
+	ExpiringHours   int  `yaml:"expiring_hours" json:"expiring_hours"`
+}
+
+type AuthServiceSettings struct {
+	BaseURL         string              `yaml:"base_url" json:"base_url"`
+	ServiceToken    string              `yaml:"service_token" json:"-"`
+	DefaultMode     string              `yaml:"default_mode" json:"default_mode"`
+	WorkspacePolicy string              `yaml:"workspace_policy" json:"workspace_policy"`
+	AllowDirect     bool                `yaml:"allow_direct" json:"allow_direct"`
+	TimeoutSeconds  int                 `yaml:"timeout_secs" json:"timeout_secs"`
+	MaxConcurrency  int                 `yaml:"max_concurrency" json:"max_concurrency"`
+	AutoRelogin     AutoReloginSettings `yaml:"auto_relogin" json:"auto_relogin"`
+}
+
+func DefaultProxyPoolSettings() ProxyPoolSettings {
+	return ProxyPoolSettings{
+		ProbeIntervalMinutes: 10,
+		ProbeTimeoutSeconds:  10,
+		MaxFailures:          2,
+	}
+}
+
+func DefaultAuthServiceSettings() AuthServiceSettings {
+	return AuthServiceSettings{
+		DefaultMode:     "codex",
+		WorkspacePolicy: "auto",
+		AllowDirect:     false,
+		TimeoutSeconds:  300,
+		MaxConcurrency:  4,
+		AutoRelogin: AutoReloginSettings{
+			Enabled:         true,
+			CooldownMinutes: 30,
+			MaxFailures:     3,
+			ExpiringHours:   24,
+		},
+	}
+}
+
+func normalizeProxyPool(s ProxyPoolSettings) ProxyPoolSettings {
+	if s.ProbeIntervalMinutes < 0 {
+		s.ProbeIntervalMinutes = 10
+	}
+	if s.ProbeTimeoutSeconds < 2 {
+		s.ProbeTimeoutSeconds = 10
+	}
+	if s.ProbeTimeoutSeconds > 60 {
+		s.ProbeTimeoutSeconds = 60
+	}
+	if s.MaxFailures < 1 {
+		s.MaxFailures = 2
+	}
+	if s.MaxFailures > 20 {
+		s.MaxFailures = 20
+	}
+	s.DefaultEntryProxy = strings.TrimSpace(s.DefaultEntryProxy)
+	return s
+}
+
+func normalizeAuthService(s AuthServiceSettings) AuthServiceSettings {
+	s.BaseURL = strings.TrimRight(strings.TrimSpace(s.BaseURL), "/")
+	s.ServiceToken = strings.TrimSpace(s.ServiceToken)
+	if s.DefaultMode != "session" && s.DefaultMode != "codex" {
+		s.DefaultMode = "codex"
+	}
+	switch s.WorkspacePolicy {
+	case "auto", "prefer_organization", "prefer_personal":
+	default:
+		s.WorkspacePolicy = "auto"
+	}
+	if s.TimeoutSeconds < 95 {
+		s.TimeoutSeconds = 300
+	}
+	if s.TimeoutSeconds > 540 {
+		s.TimeoutSeconds = 540
+	}
+	if s.MaxConcurrency < 1 {
+		s.MaxConcurrency = 4
+	}
+	if s.MaxConcurrency > 512 {
+		s.MaxConcurrency = 512
+	}
+	if s.AutoRelogin.CooldownMinutes < 1 {
+		s.AutoRelogin.CooldownMinutes = 30
+	}
+	if s.AutoRelogin.MaxFailures < 1 {
+		s.AutoRelogin.MaxFailures = 3
+	}
+	if s.AutoRelogin.ExpiringHours < 1 {
+		s.AutoRelogin.ExpiringHours = 24
+	}
+	return s
+}
+
+func (c *Config) ProxyPoolSnapshot() ProxyPoolSettings {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return normalizeProxyPool(c.ProxyPool)
+}
+
+func (c *Config) AuthServiceSnapshot() AuthServiceSettings {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return normalizeAuthService(c.AuthService)
+}
+
 type CacheSettings struct {
 	Enabled                bool `yaml:"enabled" json:"enabled"`
 	TTLSeconds             int  `yaml:"ttl_seconds" json:"ttl_seconds"`
@@ -230,7 +348,9 @@ func Load(path string) (*Config, error) {
 			Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"},
 			Upscale: UpscaleSettings{Engine: "auto", FallbackBuiltin: true, TimeoutSeconds: 120, CLIModel: "realesrgan-x4plus", BuiltinSharpen: 0.65},
 		},
-		Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true},
+		Cache:       CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true},
+		ProxyPool:   DefaultProxyPoolSettings(),
+		AuthService: DefaultAuthServiceSettings(),
 		Backup: BackupSettings{
 			Provider: "cloudflare_r2", Prefix: "backups", IntervalMinutes: 360, RotationKeep: 10,
 			Include: BackupIncludeSettings{Config: true, Accounts: true, APIKeys: true, Conversations: true, Gallery: true, CDKs: true},
@@ -248,6 +368,14 @@ func Load(path string) (*Config, error) {
 		cfg.ImageModelName = defaultImageModelName
 	}
 	cfg.ModelCatalog = normalizeModelCatalog(cfg.ModelCatalog)
+	cfg.ProxyPool = normalizeProxyPool(cfg.ProxyPool)
+	cfg.AuthService = normalizeAuthService(cfg.AuthService)
+	if value := strings.TrimSpace(os.Getenv("CODEX_AUTH_SERVICE_URL")); value != "" && cfg.AuthService.BaseURL == "" {
+		cfg.AuthService.BaseURL = strings.TrimRight(value, "/")
+	}
+	if value := strings.TrimSpace(os.Getenv("CODEX_AUTH_SERVICE_TOKEN")); value != "" && cfg.AuthService.ServiceToken == "" {
+		cfg.AuthService.ServiceToken = value
+	}
 	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
 	if cfg.DatabaseURL == "" {
 		cfg.DatabaseURL = "sqlite:///" + filepath.Join("data", "chatgpt2api.db")
@@ -372,6 +500,8 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 				value = preserveSecurity(c.raw[key], value)
 			case "backup":
 				value = preserveBackup(c.raw[key], value)
+			case "auth_service":
+				value = preserveAuthService(c.raw[key], value)
 			case "model_catalog":
 				if mc, ok := value.(map[string]any); ok {
 					mc["configured"] = true
@@ -393,6 +523,8 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	current := Config{
 		DefaultModel: "auto", ThinkingEffort: "auto",
 		ModelCatalog: DefaultModelCatalogSettings(),
+		ProxyPool:    DefaultProxyPoolSettings(),
+		AuthService:  DefaultAuthServiceSettings(),
 		Image: ImageSettings{
 			RetentionDays: 30, CleanupProtectGallery: true, CleanupProtectUserImages: true,
 			PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10,
@@ -408,7 +540,7 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 	if err := yaml.Unmarshal(data, &current); err != nil {
 		return nil, err
 	}
-	c.Proxy, c.BaseURL, c.SystemPrompt, c.DefaultModel, c.ThinkingEffort, c.ModelCatalog, c.Account, c.Image, c.ProxyRuntime, c.Cache, c.Security, c.Backup = current.Proxy, current.BaseURL, current.SystemPrompt, current.DefaultModel, current.ThinkingEffort, normalizeModelCatalog(current.ModelCatalog), current.Account, current.Image, current.ProxyRuntime, current.Cache, current.Security, current.Backup
+	c.Proxy, c.BaseURL, c.SystemPrompt, c.DefaultModel, c.ThinkingEffort, c.ModelCatalog, c.Account, c.Image, c.ProxyRuntime, c.ProxyPool, c.AuthService, c.Cache, c.Security, c.Backup = current.Proxy, current.BaseURL, current.SystemPrompt, current.DefaultModel, current.ThinkingEffort, normalizeModelCatalog(current.ModelCatalog), current.Account, current.Image, current.ProxyRuntime, normalizeProxyPool(current.ProxyPool), normalizeAuthService(current.AuthService), current.Cache, current.Security, current.Backup
 	c.ImageModelName = current.ImageModelName
 	if current.MaxUploadMB > 0 {
 		c.MaxUploadMB = current.MaxUploadMB
@@ -482,6 +614,17 @@ func (c *Config) publicLocked() map[string]any {
 		modelCatalog["enabled_models"] = []string{}
 	}
 	result["model_catalog"] = modelCatalog
+	proxyPool := map[string]any{}
+	ppData, _ := yaml.Marshal(normalizeProxyPool(c.ProxyPool))
+	yaml.Unmarshal(ppData, &proxyPool)
+	result["proxy_pool"] = proxyPool
+	authSvc := map[string]any{}
+	as := normalizeAuthService(c.AuthService)
+	asData, _ := yaml.Marshal(as)
+	yaml.Unmarshal(asData, &authSvc)
+	authSvc["has_service_token"] = as.ServiceToken != ""
+	delete(authSvc, "service_token")
+	result["auth_service"] = authSvc
 	maskSecrets(result)
 	return result
 }
@@ -557,6 +700,19 @@ func preserveBackup(current any, incoming any) any {
 	}
 	delete(next, "has_secret_access_key")
 	delete(next, "has_passphrase")
+	return next
+}
+
+func preserveAuthService(current any, incoming any) any {
+	next, ok := incoming.(map[string]any)
+	if !ok {
+		return incoming
+	}
+	previous, _ := current.(map[string]any)
+	if (next["service_token"] == nil || next["service_token"] == "") && next["has_service_token"] == true && previous != nil {
+		next["service_token"] = previous["service_token"]
+	}
+	delete(next, "has_service_token")
 	return next
 }
 

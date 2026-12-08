@@ -22,9 +22,10 @@ import (
 const codexClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
 
 type AccountService struct {
-	repo  *repository.Repository
-	proxy *ProxyService
-	logs  *LogService
+	repo        *repository.Repository
+	proxy       *ProxyService
+	logs        *LogService
+	reloginHook func(ctx context.Context, email string) (string, error)
 }
 
 func NewAccountService(repo *repository.Repository, proxy *ProxyService) *AccountService {
@@ -32,6 +33,9 @@ func NewAccountService(repo *repository.Repository, proxy *ProxyService) *Accoun
 }
 
 func (s *AccountService) SetLogger(logs *LogService) { s.logs = logs }
+func (s *AccountService) SetReloginHook(fn func(ctx context.Context, email string) (string, error)) {
+	s.reloginHook = fn
+}
 
 func (s *AccountService) List(ctx context.Context, page int, pageSize int, query string, accountType string, status string) ([]repository.Account, int64, []string, error) {
 	return s.repo.AccountPage(ctx, page, pageSize, query, accountType, status)
@@ -249,13 +253,25 @@ func (s *AccountService) RefreshScheduled(ctx context.Context) error {
 		return err
 	}
 	now := time.Now().UTC()
-	checks, keepalive, expiring := []string{}, []repository.Account{}, map[string]bool{}
+	expiringWindow := 24 * time.Hour
+	if s.proxy != nil && s.proxy.config != nil {
+		if h := s.proxy.config.AuthServiceSnapshot().AutoRelogin.ExpiringHours; h > 0 {
+			expiringWindow = time.Duration(h) * time.Hour
+		}
+	}
+	checks, keepalive, expiring, reloginCandidates := []string{}, []repository.Account{}, map[string]bool{}, []repository.Account{}
 	for _, item := range items {
 		if item.Status == "正常" || item.Status == "限流" {
 			checks = append(checks, item.AccessToken)
-			if tokenNeedsRefresh(item.AccessToken) && item.RefreshToken != "" {
-				expiring[item.AccessToken] = true
+			if tokenExpiringWithin(item.AccessToken, expiringWindow) {
+				if item.RefreshToken != "" {
+					expiring[item.AccessToken] = true
+				} else if item.Password != "" && item.Email != nil && *item.Email != "" {
+					reloginCandidates = append(reloginCandidates, item)
+				}
 			}
+		} else if item.Status == "异常" && item.Password != "" && item.Email != nil && *item.Email != "" && (item.ReloginPausedReason == nil || *item.ReloginPausedReason == "") {
+			reloginCandidates = append(reloginCandidates, item)
 		}
 		if item.RefreshToken != "" && item.Status != "禁用" && refreshKeepaliveDue(item, now) {
 			keepalive = append(keepalive, item)
@@ -263,6 +279,14 @@ func (s *AccountService) RefreshScheduled(ctx context.Context) error {
 	}
 	if len(checks) > 0 {
 		s.Refresh(ctx, checks)
+	}
+	if s.reloginHook != nil && len(reloginCandidates) > 0 {
+		for _, item := range reloginCandidates {
+			if item.Email == nil || *item.Email == "" {
+				continue
+			}
+			_, _ = s.reloginHook(ctx, *item.Email)
+		}
 	}
 	sort.Slice(keepalive, func(i int, j int) bool {
 		return refreshKeepaliveAnchor(keepalive[i]).Before(refreshKeepaliveAnchor(keepalive[j]))
@@ -289,7 +313,21 @@ func (s *AccountService) refreshToken(ctx context.Context, item repository.Accou
 	item = current
 	claims := tokenClaims(item.AccessToken)
 	expiry, _ := claims["exp"].(float64)
-	if item.RefreshToken == "" || !force && (expiry == 0 || time.Until(time.Unix(int64(expiry), 0)) > 24*time.Hour) {
+	expiringWindow := 24 * time.Hour
+	if s.proxy != nil && s.proxy.config != nil {
+		if h := s.proxy.config.AuthServiceSnapshot().AutoRelogin.ExpiringHours; h > 0 {
+			expiringWindow = time.Duration(h) * time.Hour
+		}
+	}
+	if item.RefreshToken == "" {
+		if (force || (expiry > 0 && time.Until(time.Unix(int64(expiry), 0)) <= expiringWindow)) && item.Password != "" && item.Email != nil && *item.Email != "" && s.reloginHook != nil {
+			if nextToken, reloginErr := s.reloginHook(ctx, *item.Email); reloginErr == nil && nextToken != "" {
+				return nextToken, nil
+			}
+		}
+		return item.AccessToken, nil
+	}
+	if !force && (expiry == 0 || time.Until(time.Unix(int64(expiry), 0)) > 24*time.Hour) {
 		return item.AccessToken, nil
 	}
 	clientID, _ := claims["client_id"].(string)
@@ -301,7 +339,7 @@ func (s *AccountService) refreshToken(ctx context.Context, item repository.Accou
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, openAIAuthBase+"/oauth/token", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", openAIUserAgent)
-	response, err := s.proxy.Client(item.Proxy, false, false).Do(req)
+	response, err := s.proxy.Client(s.proxy.ResolveAccountProxy(item.ProxyID, item.Proxy), false, false).Do(req)
 	if err != nil {
 		s.recordRefreshError(ctx, item.AccessToken, err.Error())
 		return item.AccessToken, nil
@@ -330,6 +368,11 @@ func (s *AccountService) refreshToken(ctx context.Context, item repository.Accou
 			detail = detail[:300]
 		}
 		s.recordRefreshError(ctx, item.AccessToken, fmt.Sprintf("oauth_refresh_http_%d: %s", response.StatusCode, detail))
+		if item.Password != "" && item.Email != nil && *item.Email != "" && s.reloginHook != nil {
+			if relogged, reloginErr := s.reloginHook(ctx, *item.Email); reloginErr == nil && relogged != "" {
+				return relogged, nil
+			}
+		}
 		return item.AccessToken, nil
 	}
 	updated := item
@@ -360,7 +403,8 @@ func (s *AccountService) remoteInfo(ctx context.Context, token string) (reposito
 	if err != nil {
 		return repository.Account{}, err
 	}
-	remaining, resetAfter, err := chatgpt.NewOpenAIBackendAPI(active, item.Proxy, s.proxy, s.proxy.config).WithAccountID(item.AccountID).QuotaInfo(ctx)
+	effectiveProxy := s.proxy.ResolveAccountProxy(item.ProxyID, item.Proxy)
+	remaining, resetAfter, err := chatgpt.NewOpenAIBackendAPI(active, effectiveProxy, s.proxy, s.proxy.config).WithAccountID(item.AccountID).QuotaInfo(ctx)
 	if err != nil && invalidTokenError(err) {
 		refreshed, _ := s.refreshToken(ctx, item, true)
 		if refreshed != active {
@@ -368,7 +412,8 @@ func (s *AccountService) remoteInfo(ctx context.Context, token string) (reposito
 			if err != nil {
 				return repository.Account{}, err
 			}
-			remaining, resetAfter, err = chatgpt.NewOpenAIBackendAPI(refreshed, item.Proxy, s.proxy, s.proxy.config).WithAccountID(item.AccountID).QuotaInfo(ctx)
+			effectiveProxy = s.proxy.ResolveAccountProxy(item.ProxyID, item.Proxy)
+			remaining, resetAfter, err = chatgpt.NewOpenAIBackendAPI(refreshed, effectiveProxy, s.proxy, s.proxy.config).WithAccountID(item.AccountID).QuotaInfo(ctx)
 			active = refreshed
 		}
 	}
@@ -454,8 +499,12 @@ func invalidTokenError(err error) bool {
 }
 
 func tokenNeedsRefresh(token string) bool {
+	return tokenExpiringWithin(token, 24*time.Hour)
+}
+
+func tokenExpiringWithin(token string, window time.Duration) bool {
 	expiry, _ := tokenClaims(token)["exp"].(float64)
-	return expiry > 0 && time.Until(time.Unix(int64(expiry), 0)) <= 24*time.Hour
+	return expiry > 0 && time.Until(time.Unix(int64(expiry), 0)) <= window
 }
 
 func refreshKeepaliveAnchor(item repository.Account) time.Time {
@@ -513,6 +562,24 @@ func mergeImportedAccount(current repository.Account, incoming repository.Accoun
 	}
 	if incoming.Proxy == "" {
 		incoming.Proxy = current.Proxy
+	}
+	if incoming.ProxyID == "" {
+		incoming.ProxyID = current.ProxyID
+	}
+	if incoming.Password == "" {
+		incoming.Password = current.Password
+	}
+	if incoming.MFASecret == "" {
+		incoming.MFASecret = current.MFASecret
+	}
+	if incoming.AuthMode == "" {
+		incoming.AuthMode = current.AuthMode
+	}
+	if incoming.LastReloginAt == nil {
+		incoming.LastReloginAt = current.LastReloginAt
+	}
+	if incoming.MailboxJSON == "" {
+		incoming.MailboxJSON = current.MailboxJSON
 	}
 	if incoming.Remaining == 0 {
 		incoming.Remaining = current.Remaining

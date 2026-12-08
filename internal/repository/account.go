@@ -31,8 +31,15 @@ type Account struct {
 	LastError     *string `gorm:"type:text"`
 	CreatedAt     string  `gorm:"size:32;not null"`
 	ImageInflight int     `gorm:"not null;default:0"`
-	Password      string  `gorm:"type:text;not null;default:''"`
-	MailboxJSON   string  `gorm:"type:text;not null;default:''"`
+	Password             string  `gorm:"type:text;not null;default:''"`
+	MFASecret            string  `gorm:"type:text;not null;default:''"`
+	AuthMode             string  `gorm:"size:32;not null;default:''"`
+	ProxyID              string  `gorm:"size:64;not null;default:'';index"`
+	ReloginFailStreak    int     `gorm:"not null;default:0"`
+	ReloginCooldownUntil *string `gorm:"size:32"`
+	ReloginPausedReason  *string `gorm:"type:text"`
+	LastReloginAt        *string `gorm:"size:32"`
+	MailboxJSON          string  `gorm:"type:text;not null;default:''"`
 }
 
 func (Account) TableName() string { return "accounts" }
@@ -185,6 +192,7 @@ func (r *Repository) ReplaceAccountToken(ctx context.Context, email string, item
 		"type":            item.Type,
 		"is_codex":        item.IsCodex,
 		"proxy":           item.Proxy,
+		"proxy_id":        item.ProxyID,
 		"last_refresh_at": item.LastRefreshAt,
 		"last_error":      item.LastError,
 	}
