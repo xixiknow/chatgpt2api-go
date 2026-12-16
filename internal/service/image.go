@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
@@ -35,6 +36,9 @@ type ImageService struct {
 	galleryPathList func(ctx context.Context) ([]string, error)
 	root            string
 	mu              sync.Mutex
+	syncMu          sync.Mutex
+	dirCache        sync.Map
+	saveSeq         atomic.Uint64
 }
 
 type StoredImage struct {
@@ -81,7 +85,8 @@ func (s *ImageService) Save(ctx context.Context, data []byte, baseURL string) (S
 func (s *ImageService) SaveWithMeta(ctx context.Context, data []byte, baseURL string, meta ImageSaveMeta) (StoredImage, error) {
 	digest := md5.Sum(data)
 	now := time.Now()
-	rel := filepath.ToSlash(filepath.Join(now.Format("2006"), now.Format("01"), now.Format("02"), strconvTime(now)+"_"+hex.EncodeToString(digest[:])+".png"))
+	seq := strconv.FormatUint(s.saveSeq.Add(1), 36)
+	rel := filepath.ToSlash(filepath.Join(now.Format("2006"), now.Format("01"), now.Format("02"), strconvTime(now)+"_"+seq+"_"+hex.EncodeToString(digest[:])+".png"))
 	settings := s.config.Image.Storage
 	local, webdav := settings.Mode != "webdav", settings.Enabled && (settings.Mode == "webdav" || settings.Mode == "both")
 	remote := ""
@@ -90,8 +95,12 @@ func (s *ImageService) SaveWithMeta(ctx context.Context, data []byte, baseURL st
 		if err != nil {
 			return StoredImage{}, err
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			return StoredImage{}, err
+		dir := filepath.Dir(path)
+		if _, ok := s.dirCache.Load(dir); !ok {
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				return StoredImage{}, err
+			}
+			s.dirCache.Store(dir, struct{}{})
 		}
 		if err := os.WriteFile(path, data, 0644); err != nil {
 			return StoredImage{}, err
@@ -124,8 +133,6 @@ func (s *ImageService) SaveWithMeta(ctx context.Context, data []byte, baseURL st
 		Model: meta.Model, Resolution: meta.Resolution,
 		CreatedAt: now.Format("2006-01-02 15:04:05"),
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.repo.SaveFile(ctx, item); err != nil {
 		return StoredImage{}, err
 	}
@@ -573,8 +580,8 @@ func (s *ImageService) Sync(ctx context.Context) (map[string]int, error) {
 	if !s.config.Image.Storage.Enabled || s.config.Image.Storage.Mode == "local" {
 		return nil, errors.New("WebDAV 图片存储未启用")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
 	items, err := s.repo.Files(ctx, "image")
 	if err != nil {
 		return nil, err

@@ -30,7 +30,7 @@ type ProxyService struct {
 	config       *config.Config
 	mu           sync.RWMutex
 	clearance    map[string]Clearance
-	clientMu     sync.Mutex
+	clientMu     sync.RWMutex
 	clients      map[string]*http.Client
 	tlsClient    map[string]tls_client.HttpClient
 	poolResolver func(proxyID string) (string, bool)
@@ -62,12 +62,23 @@ func (s *ProxyService) ResolveAccountProxy(proxyID string, fallbackProxy string)
 
 func (s *ProxyService) Client(accountProxy string, resource bool, upstream bool) *http.Client {
 	proxyURL, _ := s.proxy(accountProxy, resource, upstream)
+	s.clientMu.RLock()
+	if client := s.clients[proxyURL]; client != nil {
+		s.clientMu.RUnlock()
+		return client
+	}
+	s.clientMu.RUnlock()
 	s.clientMu.Lock()
 	defer s.clientMu.Unlock()
 	if client := s.clients[proxyURL]; client != nil {
 		return client
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 2048
+	transport.MaxIdleConnsPerHost = 1024
+	transport.MaxConnsPerHost = 0
+	transport.IdleConnTimeout = 90 * time.Second
+	transport.ForceAttemptHTTP2 = true
 	if proxyURL != "" {
 		parsed, err := url.Parse(normalizeProxyURL(proxyURL))
 		if err == nil && (parsed.Scheme == "socks5" || parsed.Scheme == "socks5h") {
@@ -97,12 +108,30 @@ func (s *ProxyService) TLSClient(accountProxy string, resource bool, timeoutSeco
 		timeout = timeoutSeconds[0]
 	}
 	key := proxyURL + "|" + strconv.Itoa(timeout)
+	s.clientMu.RLock()
+	if client := s.tlsClient[key]; client != nil {
+		s.clientMu.RUnlock()
+		return client, nil
+	}
+	s.clientMu.RUnlock()
 	s.clientMu.Lock()
 	defer s.clientMu.Unlock()
 	if client := s.tlsClient[key]; client != nil {
 		return client, nil
 	}
-	options := []tls_client.HttpClientOption{tls_client.WithTimeoutSeconds(timeout), tls_client.WithClientProfile(profiles.Chrome_146), tls_client.WithRandomTLSExtensionOrder()}
+	idleTimeout := 90 * time.Second
+	options := []tls_client.HttpClientOption{
+		tls_client.WithTimeoutSeconds(timeout),
+		tls_client.WithClientProfile(profiles.Chrome_146),
+		tls_client.WithRandomTLSExtensionOrder(),
+		tls_client.WithTransportOptions(&tls_client.TransportOptions{
+			IdleConnTimeout:     &idleTimeout,
+			MaxIdleConns:        2048,
+			MaxIdleConnsPerHost: 1024,
+			ReadBufferSize:      64 * 1024,
+			WriteBufferSize:     64 * 1024,
+		}),
+	}
 	if proxyURL != "" {
 		options = append(options, tls_client.WithProxyUrl(normalizeProxyURL(proxyURL)))
 	}

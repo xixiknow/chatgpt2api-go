@@ -3,6 +3,9 @@ package repository
 import (
 	"context"
 	"time"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type Log struct {
@@ -83,6 +86,27 @@ func (r *Repository) SaveLog(ctx context.Context, item Log) error {
 	}
 	item.Status, item.Model, item.KeyName, item.DurationMS = status, model, keyName, duration
 	return r.db.WithContext(ctx).Save(&item).Error
+}
+
+func (r *Repository) BatchUpsertLogs(ctx context.Context, items []Log) error {
+	if len(items) == 0 {
+		return nil
+	}
+	prepared := make([]Log, len(items))
+	for i, item := range items {
+		category, status, model, keyName, duration := logColumns(item.Detail)
+		if item.Category == "" {
+			item.Category = category
+		}
+		item.Status, item.Model, item.KeyName, item.DurationMS = status, model, keyName, duration
+		prepared[i] = item
+	}
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "id"}},
+			UpdateAll: true,
+		}).CreateInBatches(prepared, 100).Error
+	})
 }
 
 func (r *Repository) UpdateLog(ctx context.Context, id string, summary string, detail map[string]any) error {

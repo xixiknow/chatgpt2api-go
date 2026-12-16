@@ -17,8 +17,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
@@ -26,8 +28,12 @@ import (
 )
 
 type UpscaleService struct {
-	config *config.Config
-	proxy  *ProxyService
+	config        *config.Config
+	proxy         *ProxyService
+	httpClient    *http.Client
+	builtinMu     sync.Mutex
+	builtinActive int
+	builtinNotify chan struct{}
 }
 
 type UpscaleResult struct {
@@ -41,7 +47,54 @@ type UpscaleResult struct {
 }
 
 func NewUpscaleService(cfg *config.Config, proxy *ProxyService) *UpscaleService {
-	return &UpscaleService{config: cfg, proxy: proxy}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 512
+	transport.MaxIdleConnsPerHost = 256
+	transport.IdleConnTimeout = 90 * time.Second
+	transport.ForceAttemptHTTP2 = true
+	return &UpscaleService{
+		config:        cfg,
+		proxy:         proxy,
+		httpClient:    &http.Client{Transport: transport},
+		builtinNotify: make(chan struct{}),
+	}
+}
+
+func (s *UpscaleService) builtinMaxConcurrency() int {
+	if s.config != nil && s.config.Image.Upscale.MaxConcurrency > 0 {
+		return s.config.Image.Upscale.MaxConcurrency
+	}
+	return max(2, runtime.NumCPU())
+}
+
+func (s *UpscaleService) acquireBuiltinSlot(ctx context.Context) (func(), error) {
+	for {
+		s.builtinMu.Lock()
+		limit := s.builtinMaxConcurrency()
+		if s.builtinActive < limit {
+			s.builtinActive++
+			s.builtinMu.Unlock()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					s.builtinMu.Lock()
+					if s.builtinActive > 0 {
+						s.builtinActive--
+					}
+					close(s.builtinNotify)
+					s.builtinNotify = make(chan struct{})
+					s.builtinMu.Unlock()
+				})
+			}, nil
+		}
+		waitCh := s.builtinNotify
+		s.builtinMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-waitCh:
+		}
+	}
 }
 
 // Upscale enlarges PNG/JPEG/WEBP image bytes to target resolution ("2k" or "4k")
@@ -90,6 +143,11 @@ func (s *UpscaleService) Upscale(ctx context.Context, data []byte, target string
 		return s.upscaleCLI(ctx, data, cfg, scale)
 	}
 	runBuiltin := func() (UpscaleResult, error) {
+		release, err := s.acquireBuiltinSlot(ctx)
+		if err != nil {
+			return UpscaleResult{}, err
+		}
+		defer release()
 		out, err := s.upscaleBuiltin(srcImg, dstW, dstH, cfg.BuiltinSharpen)
 		if err != nil {
 			return UpscaleResult{}, err
@@ -111,7 +169,8 @@ func (s *UpscaleService) Upscale(ctx context.Context, data []byte, target string
 			aiImg = imaging.Resize(aiImg, dstW, dstH, imaging.Lanczos)
 		}
 		buf := bytes.NewBuffer(nil)
-		if err := png.Encode(buf, aiImg); err != nil {
+		encoder := png.Encoder{CompressionLevel: png.BestSpeed}
+		if err := encoder.Encode(buf, aiImg); err != nil {
 			return UpscaleResult{}, err
 		}
 		return UpscaleResult{
@@ -223,7 +282,10 @@ func (s *UpscaleService) upscaleHTTP(ctx context.Context, data []byte, cfg confi
 	if cfg.HTTPAPIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+cfg.HTTPAPIKey)
 	}
-	client := &http.Client{Timeout: timeout}
+	client := s.httpClient
+	if client == nil {
+		client = &http.Client{Timeout: timeout}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -340,7 +402,8 @@ func (s *UpscaleService) upscaleBuiltin(src image.Image, dstW int, dstH int, sha
 		cur = imaging.Sharpen(cur, sigma)
 	}
 	buf := bytes.NewBuffer(nil)
-	if err := png.Encode(buf, cur); err != nil {
+	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := encoder.Encode(buf, cur); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

@@ -350,18 +350,43 @@ func (d singleConnDialer) Dial(_, _ string) (net.Conn, error) { return d.conn, n
 
 // ProxyPoolService manages the persistent pool of proxies, health checks, and balanced assignment.
 type ProxyPoolService struct {
-	repo   *repository.Repository
-	proxy  *ProxyService
-	config *config.Config
-	mu     sync.Mutex
+	repo     *repository.Repository
+	proxy    *ProxyService
+	config   *config.Config
+	mu       sync.Mutex
+	cacheMu  sync.RWMutex
+	urlCache map[string]cachedProxyURL
+}
+
+type cachedProxyURL struct {
+	url       string
+	ok        bool
+	expiresAt time.Time
 }
 
 func NewProxyPoolService(repo *repository.Repository, proxy *ProxyService, cfg *config.Config) *ProxyPoolService {
-	svc := &ProxyPoolService{repo: repo, proxy: proxy, config: cfg}
+	svc := &ProxyPoolService{
+		repo:     repo,
+		proxy:    proxy,
+		config:   cfg,
+		urlCache: map[string]cachedProxyURL{},
+	}
 	if proxy != nil {
 		proxy.SetPoolResolver(svc.ResolveRuntimeURL)
 	}
 	return svc
+}
+
+func (s *ProxyPoolService) invalidateURLCache(ids ...string) {
+	s.cacheMu.Lock()
+	if len(ids) == 0 {
+		clear(s.urlCache)
+	} else {
+		for _, id := range ids {
+			delete(s.urlCache, id)
+		}
+	}
+	s.cacheMu.Unlock()
 }
 
 type ProxyNodeView struct {
@@ -486,6 +511,9 @@ func (s *ProxyPoolService) AddBatch(ctx context.Context, items []ProxyImportInpu
 		}
 		added++
 	}
+	if added > 0 {
+		s.invalidateURLCache()
+	}
 	return added, skipped, errs, nil
 }
 
@@ -525,12 +553,17 @@ func (s *ProxyPoolService) Update(ctx context.Context, id string, patch map[stri
 	if err != nil {
 		return ProxyNodeView{}, err
 	}
+	s.invalidateURLCache(id)
 	counts, _ := s.repo.AccountCountByProxyID(ctx)
 	return toProxyView(updated, counts[updated.ID]), nil
 }
 
 func (s *ProxyPoolService) Delete(ctx context.Context, ids []string) (int64, error) {
-	return s.repo.DeleteProxies(ctx, ids)
+	deleted, err := s.repo.DeleteProxies(ctx, ids)
+	if err == nil && deleted > 0 {
+		s.invalidateURLCache(ids...)
+	}
+	return deleted, err
 }
 
 // ResolveSpec resolves a proxy node ID to a full ProxySpec (applying default_entry_proxy for SOCKS5 if node EntryURL is empty).
@@ -555,11 +588,24 @@ func (s *ProxyPoolService) ResolveRuntimeURL(proxyID string) (string, bool) {
 	if id == "" {
 		return "", false
 	}
-	node, err := s.repo.ProxyByID(context.Background(), id)
-	if err != nil || !node.Enabled || node.Status == "dead" {
-		return "", false
+	now := time.Now()
+	s.cacheMu.RLock()
+	if cached, hit := s.urlCache[id]; hit && now.Before(cached.expiresAt) {
+		s.cacheMu.RUnlock()
+		return cached.url, cached.ok
 	}
-	return node.URL, true
+	s.cacheMu.RUnlock()
+
+	node, err := s.repo.ProxyByID(context.Background(), id)
+	entry := cachedProxyURL{expiresAt: now.Add(30 * time.Second)}
+	if err == nil && node.Enabled && node.Status != "dead" {
+		entry.url = node.URL
+		entry.ok = true
+	}
+	s.cacheMu.Lock()
+	s.urlCache[id] = entry
+	s.cacheMu.Unlock()
+	return entry.url, entry.ok
 }
 
 func (s *ProxyPoolService) specFromNode(node repository.ProxyNode) ProxySpec {
@@ -708,6 +754,7 @@ func (s *ProxyPoolService) TestOne(ctx context.Context, id string) (ProxyNodeVie
 	if err != nil {
 		return ProxyNodeView{}, err
 	}
+	s.invalidateURLCache(id)
 	counts, _ := s.repo.AccountCountByProxyID(ctx)
 	return toProxyView(updated, counts[updated.ID]), nil
 }

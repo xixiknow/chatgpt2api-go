@@ -1221,5 +1221,8 @@ func writeImageError(c *gin.Context, err error) {
 	} else if strings.Contains(lower, "backend-api/") || strings.Contains(lower, "status=") || strings.Contains(lower, "body=") || strings.Contains(lower, "chatgpt.com") || strings.Contains(lower, "upstreamhttperror") {
 		message = "The image generation request failed. Please try again later."
 	}
+	if status == http.StatusTooManyRequests {
+		c.Header("Retry-After", "3")
+	}
 	c.JSON(status, gin.H{"error": gin.H{"message": message, "type": errorType, "param": param, "code": code}})
 }

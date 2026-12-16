@@ -2450,6 +2450,10 @@
                 <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in onOff"><button type="button" class="tab" :class="{ 'tab-active': config.cleanup_protect_user_images === value }" @click="config.cleanup_protect_user_images = value" x-text="label"></button></template></div>
               </div>
               <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">生图前实时校验上游额度</div><p class="setting-desc">开启后每次生图前会先同步请求上游查询额度；高并发场景建议保持关闭，改由定时刷新与限流自动换号维护。</p></div>
+                <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in onOff"><button type="button" class="tab" :class="{ 'tab-active': config.image_preflight_quota_check === value }" @click="config.image_preflight_quota_check = value" x-text="label"></button></template></div>
+              </div>
+              <div class="setting-row">
                 <div class="setting-text"><div class="setting-name">任务结束后移除本地对话</div><p class="setting-desc">图片任务完成、失败或超时后，隐藏对应的对话记录。</p></div>
                 <div class="tabs tabs-box tabs-sm segmented"><template x-for="[value, label] in onOff"><button type="button" class="tab" :class="{ 'tab-active': config.remove_conversation_after_result === value }" @click="config.remove_conversation_after_result = value" x-text="label"></button></template></div>
               </div>
@@ -2495,6 +2499,10 @@
               <div class="setting-row">
                 <div class="setting-text"><div class="setting-name">内置算法锐化强度</div><p class="setting-desc">0–2.0，默认 0.65，在 Lanczos3 渐进放大后执行温和边缘锐化。</p></div>
                 <input type="number" step="0.05" min="0" max="2" class="input input-sm num" x-model.number="config.image_upscale.builtin_sharpen">
+              </div>
+              <div class="setting-row">
+                <div class="setting-text"><div class="setting-name">内置超分并发上限</div><p class="setting-desc">限制同时执行的 CPU 超分任务数（0 表示自动按 CPU 核数限制，防止 4K 并发 OOM）。</p></div>
+                <label class="input input-sm"><input type="number" min="0" x-model.number="config.image_upscale.max_concurrency"><span class="text-subtle">路</span></label>
               </div>
               <div class="setting-row">
                 <div class="setting-text"><div class="setting-name">测试超分引擎</div><p class="setting-desc">先保存当前设置，再对测试图执行一次 2K 超分验证。</p></div>

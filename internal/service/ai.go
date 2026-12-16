@@ -19,25 +19,28 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/basketikun/chatgpt2api/internal/config"
 	"github.com/basketikun/chatgpt2api/internal/protocol"
+	"github.com/basketikun/chatgpt2api/internal/repository"
 	chatgpt "github.com/basketikun/chatgpt2api/internal/upstream"
 	"github.com/disintegration/imaging"
 )
 
 type AIService struct {
-	accounts *AccountService
-	catalog  *CatalogService
-	images   *ImageService
-	logs     *LogService
-	proxy    *ProxyService
-	config   *config.Config
-	upscaler *UpscaleService
-	filter   *ContentFilter
-	cacheMu  sync.Mutex
-	cache    map[string]cachedProtocol
+	accounts         *AccountService
+	catalog          *CatalogService
+	images           *ImageService
+	logs             *LogService
+	proxy            *ProxyService
+	config           *config.Config
+	upscaler         *UpscaleService
+	filter           *ContentFilter
+	cacheMu          sync.Mutex
+	cache            map[string]cachedProtocol
+	activeImageSlots atomic.Int64
 }
 
 type TextOptions struct {
@@ -347,18 +350,18 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, spe
 	if request.OnProgress != nil {
 		request.OnProgress("selecting_account")
 	}
-	var token string
+	var account repository.Account
 	var err error
 	if spec.RequireCodex && spec.Mode == "native" && spec.PinnedPlan == "" && len(plans) == 0 {
 		// 先按 Pro -> Plus -> Team 优先级尝试付费 Codex 账号，再兜底全部 Codex 账号
 		for _, preferred := range [][]string{{"pro"}, {"plus"}, {"team"}, nil} {
-			token, err = s.accounts.ImageToken(ctx, []string{"codex"}, preferred)
+			account, err = s.accounts.ImageAccount(ctx, []string{"codex"}, preferred)
 			if err == nil {
 				break
 			}
 		}
 	} else {
-		token, err = s.accounts.ImageToken(ctx, routes, plans)
+		account, err = s.accounts.ImageAccount(ctx, routes, plans)
 	}
 	if err != nil {
 		if spec.Mode == "native" {
@@ -369,19 +372,25 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, spe
 		}
 		return ImageResult{}, false, newImageError(err)
 	}
+	token := account.AccessToken
+	email := ""
+	if account.Email != nil {
+		email = *account.Email
+	}
 	success := false
-	defer func() { s.accounts.ReleaseImageToken(context.Background(), token, success) }()
-	account, _ := s.accounts.Account(ctx, token)
+	defer func() {
+		if email != "" {
+			s.accounts.ReleaseImageAccountByEmail(context.Background(), email, success)
+		} else {
+			s.accounts.ReleaseImageToken(context.Background(), token, success)
+		}
+	}()
 	codex := spec.RequireCodex || (account.IsCodex && slices.Contains(routes, "codex"))
 	if spec.Mode == "native" && !account.IsCodex {
 		return ImageResult{}, false, &ImageError{
 			Err:    fmt.Errorf("原生 %s 仅支持 Codex 账号，拒绝降级为 1K", strings.ToUpper(spec.Resolution)),
 			Status: http.StatusBadGateway, Type: "server_error", Code: "high_resolution_generation_failed",
 		}
-	}
-	email := ""
-	if account.Email != nil {
-		email = *account.Email
 	}
 	callLog.Update(map[string]any{"account_email": email})
 	callLog.Add("已选择上游账号", map[string]any{"account_email": email, "position": index, "mode": spec.Mode, "resolution": spec.Resolution, "codex": codex})
@@ -460,6 +469,10 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, spe
 	if err != nil {
 		if resetAt, ok := chatgpt.RateLimitResetAt(err); ok {
 			s.accounts.RecordRateLimit(ctx, token, resetAt, err.Error())
+		} else if invalidTokenError(err) {
+			if refreshed, refreshErr := s.accounts.RefreshToken(ctx, token, true); refreshErr != nil || refreshed == "" || refreshed == token {
+				s.accounts.RemoveInvalid(ctx, token)
+			}
 		}
 		imageErr := newImageError(err)
 		if spec.Mode == "native" && imageErr.Code != "content_policy_violation" {
@@ -526,10 +539,37 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, spe
 	if stored.Height != nil {
 		h = *stored.Height
 	}
-	result := ImageResult{B64: base64.StdEncoding.EncodeToString(data), URL: stored.URL, Rel: stored.Rel, RevisedPrompt: request.Prompt, Width: w, Height: h, Engine: engineUsed}
+	b64 := ""
+	if request.ResponseFormat != "url" {
+		b64 = base64.StdEncoding.EncodeToString(data)
+	}
+	result := ImageResult{B64: b64, URL: stored.URL, Rel: stored.Rel, RevisedPrompt: request.Prompt, Width: w, Height: h, Engine: engineUsed}
 	callLog.Add("图片已保存", map[string]any{"position": index, "url": stored.URL, "width": w, "height": h, "resolution": resolutionTag})
 	success = true
 	return result, false, nil
+}
+
+func (s *AIService) ActiveImageSlots() int64 { return s.activeImageSlots.Load() }
+
+func (s *AIService) tryAcquireImageConcurrency(count int) (func(), error) {
+	if s.config == nil || s.config.Image.MaxConcurrency <= 0 {
+		s.activeImageSlots.Add(int64(count))
+		return func() { s.activeImageSlots.Add(-int64(count)) }, nil
+	}
+	limit := int64(s.config.Image.MaxConcurrency)
+	delta := int64(max(1, count))
+	for {
+		cur := s.activeImageSlots.Load()
+		if cur+delta > limit {
+			return nil, &ImageError{
+				Err:    fmt.Errorf("当前生图并发已达上限 (%d)，请稍后重试", limit),
+				Status: http.StatusTooManyRequests, Type: "rate_limit_error", Code: "concurrency_limit_exceeded",
+			}
+		}
+		if s.activeImageSlots.CompareAndSwap(cur, cur+delta) {
+			return func() { s.activeImageSlots.Add(-delta) }, nil
+		}
+	}
 }
 
 func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *CallLog) ([]ImageResult, error) {
@@ -580,6 +620,12 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
 		return nil, err
 	}
+	releaseConcurrency, concErr := s.tryAcquireImageConcurrency(request.Count)
+	if concErr != nil {
+		callLog.Save("触发并发保护", "failed", map[string]any{"error": concErr.Error()})
+		return nil, concErr
+	}
+	defer releaseConcurrency()
 	if s.config.BaseURL != "" {
 		request.BaseURL = s.config.BaseURL
 	}

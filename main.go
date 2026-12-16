@@ -121,14 +121,23 @@ func main() {
 	backupService.StartScheduler(ctx)
 	catalogService.StartScheduler(ctx)
 
-	server := &http.Server{Addr: net.JoinHostPort(cfg.Bind, cfg.Port), Handler: engine, ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{
+		Addr:              net.JoinHostPort(cfg.Bind, cfg.Port),
+		Handler:           engine,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	go func() {
 		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		server.Shutdown(shutdown)
+		_ = server.Shutdown(shutdown)
+		logService.Close()
+		authService.Close()
 	}()
 	if err = server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
+	logService.Close()
+	authService.Close()
 }

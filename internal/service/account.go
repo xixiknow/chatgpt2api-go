@@ -17,19 +17,51 @@ import (
 
 	"github.com/basketikun/chatgpt2api/internal/repository"
 	chatgpt "github.com/basketikun/chatgpt2api/internal/upstream"
+	"golang.org/x/sync/singleflight"
 )
 
 const codexClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
 
 type AccountService struct {
-	repo        *repository.Repository
-	proxy       *ProxyService
-	logs        *LogService
-	reloginHook func(ctx context.Context, email string) (string, error)
+	repo            *repository.Repository
+	proxy           *ProxyService
+	logs            *LogService
+	reloginHook     func(ctx context.Context, email string) (string, error)
+	refreshGroup    singleflight.Group
+	remoteInfoGroup singleflight.Group
+	slotMu          sync.Mutex
+	slotNotify      chan struct{}
 }
 
 func NewAccountService(repo *repository.Repository, proxy *ProxyService) *AccountService {
-	return &AccountService{repo: repo, proxy: proxy}
+	return &AccountService{
+		repo:       repo,
+		proxy:      proxy,
+		slotNotify: make(chan struct{}),
+	}
+}
+
+func (s *AccountService) slotWaitChannel() <-chan struct{} {
+	s.slotMu.Lock()
+	ch := s.slotNotify
+	s.slotMu.Unlock()
+	return ch
+}
+
+func (s *AccountService) notifyImageSlotReleased() {
+	s.slotMu.Lock()
+	close(s.slotNotify)
+	s.slotNotify = make(chan struct{})
+	s.slotMu.Unlock()
+}
+
+func (s *AccountService) expiringWindow() time.Duration {
+	if s.proxy != nil && s.proxy.config != nil {
+		if h := s.proxy.config.AuthServiceSnapshot().AutoRelogin.ExpiringHours; h > 0 {
+			return time.Duration(h) * time.Hour
+		}
+	}
+	return 24 * time.Hour
 }
 
 func (s *AccountService) SetLogger(logs *LogService) { s.logs = logs }
@@ -176,48 +208,84 @@ func (s *AccountService) RecordRateLimit(ctx context.Context, token string, rese
 }
 
 func (s *AccountService) ImageToken(ctx context.Context, routes []string, plans []string) (string, error) {
+	account, err := s.ImageAccount(ctx, routes, plans)
+	if err != nil {
+		return "", err
+	}
+	return account.AccessToken, nil
+}
+
+// ImageAccount acquires an image generation slot and returns the claimed account directly
+// so callers do not need to query the DB a second time.
+func (s *AccountService) ImageAccount(ctx context.Context, routes []string, plans []string) (repository.Account, error) {
 	attempted := map[string]bool{}
+	preflight := s.proxy != nil && s.proxy.config != nil && s.proxy.config.Image.PreflightQuotaCheck
+	expWindow := s.expiringWindow()
 	for attempts := 0; attempts < 20; {
-		concurrency := max(1, s.proxy.config.Image.AccountConcurrency)
+		concurrency := 1
+		if s.proxy != nil && s.proxy.config != nil {
+			concurrency = max(1, s.proxy.config.Image.AccountConcurrency)
+		}
+		waitCh := s.slotWaitChannel()
 		selected, acquired, err := s.repo.AcquireImageAccount(ctx, routes, plans, concurrency, attempted)
 		if err != nil {
-			return "", err
+			return repository.Account{}, err
 		}
 		if !acquired {
 			available, err := s.repo.ImageAccountAvailable(ctx, routes, plans, attempted)
 			if err != nil {
-				return "", err
+				return repository.Account{}, err
 			}
 			if !available {
-				return "", fmt.Errorf("当前没有可用图片额度（已尝试 %d 个账号）", len(attempted))
+				return repository.Account{}, fmt.Errorf("当前没有可用图片额度（已尝试 %d 个账号）", len(attempted))
 			}
 			select {
 			case <-ctx.Done():
-				return "", ctx.Err()
-			case <-time.After(time.Second):
+				return repository.Account{}, ctx.Err()
+			case <-waitCh:
+				continue
+			case <-time.After(500 * time.Millisecond):
 				continue
 			}
 		}
 		attempts++
-		attempted[*selected.Email] = true
+		if selected.Email != nil && *selected.Email != "" {
+			attempted[*selected.Email] = true
+		}
+		if !preflight {
+			if tokenExpiringWithin(selected.AccessToken, expWindow) {
+				if refreshed, refreshErr := s.refreshToken(ctx, selected, false); refreshErr == nil && refreshed != "" {
+					selected.AccessToken = refreshed
+				}
+			}
+			return selected, nil
+		}
 		account, err := s.remoteInfo(ctx, selected.AccessToken)
 		if err == nil && account.Status == "正常" && account.Quota > 0 && (account.IsCodex || slices.Contains(routes, "web")) && (len(plans) == 0 || slices.Contains(plans, account.Type)) {
-			return account.AccessToken, nil
+			return account, nil
 		}
-		s.repo.ReleaseImageAccountByID(ctx, selected.ID)
+		_ = s.repo.ReleaseImageAccountByID(ctx, selected.ID)
+		s.notifyImageSlotReleased()
 	}
-	return "", fmt.Errorf("当前没有可用图片额度（已尝试 %d 个账号）", len(attempted))
+	return repository.Account{}, fmt.Errorf("当前没有可用图片额度（已尝试 %d 个账号）", len(attempted))
 }
 
 func (s *AccountService) ReleaseImageToken(ctx context.Context, token string, success bool) {
-	s.repo.ReleaseImageAccount(ctx, tokenEmail(token), success, time.Now().UTC().Format(time.RFC3339))
+	s.ReleaseImageAccountByEmail(ctx, tokenEmail(token), success)
+}
+
+func (s *AccountService) ReleaseImageAccountByEmail(ctx context.Context, email string, success bool) {
+	if email != "" {
+		_ = s.repo.ReleaseImageAccountNoFetch(ctx, email, success, time.Now().UTC().Format(time.RFC3339Nano))
+	}
+	s.notifyImageSlotReleased()
 }
 
 func (s *AccountService) Refresh(ctx context.Context, tokens []string) (int, []map[string]string) {
 	refreshed, failures := 0, []map[string]string{}
 	var mu sync.Mutex
 	var wait sync.WaitGroup
-	slots := make(chan struct{}, 8)
+	slots := make(chan struct{}, 32)
 	for _, token := range tokens {
 		slots <- struct{}{}
 		wait.Add(1)
@@ -312,6 +380,23 @@ func (s *AccountService) RefreshScheduled(ctx context.Context) error {
 }
 
 func (s *AccountService) refreshToken(ctx context.Context, item repository.Account, force bool) (string, error) {
+	if item.Email == nil || *item.Email == "" {
+		return item.AccessToken, nil
+	}
+	key := *item.Email
+	if force {
+		key = "force:" + key
+	}
+	v, err, _ := s.refreshGroup.Do(key, func() (any, error) {
+		return s.refreshTokenUncoalesced(context.WithoutCancel(ctx), item, force)
+	})
+	if v == nil {
+		return item.AccessToken, err
+	}
+	return v.(string), err
+}
+
+func (s *AccountService) refreshTokenUncoalesced(ctx context.Context, item repository.Account, force bool) (string, error) {
 	current, err := s.repo.AccountByEmail(ctx, *item.Email)
 	if err != nil {
 		return item.AccessToken, nil
@@ -399,6 +484,20 @@ func (s *AccountService) refreshToken(ctx context.Context, item repository.Accou
 }
 
 func (s *AccountService) remoteInfo(ctx context.Context, token string) (repository.Account, error) {
+	email := tokenEmail(token)
+	if email == "" {
+		return s.remoteInfoUncoalesced(ctx, token)
+	}
+	v, err, _ := s.remoteInfoGroup.Do(email, func() (any, error) {
+		return s.remoteInfoUncoalesced(context.WithoutCancel(ctx), token)
+	})
+	if err != nil {
+		return repository.Account{}, err
+	}
+	return v.(repository.Account), nil
+}
+
+func (s *AccountService) remoteInfoUncoalesced(ctx context.Context, token string) (repository.Account, error) {
 	email := tokenEmail(token)
 	item, err := s.repo.AccountByEmail(ctx, email)
 	if err != nil {

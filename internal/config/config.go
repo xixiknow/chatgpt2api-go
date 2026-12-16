@@ -144,6 +144,8 @@ type ImageSettings struct {
 	PollInitialWaitSeconds   float64         `yaml:"poll_initial_wait_secs" json:"poll_initial_wait_secs"`
 	AccountConcurrency       int             `yaml:"account_concurrency" json:"account_concurrency"`
 	AccountRetries           int             `yaml:"account_retries" json:"account_retries"`
+	MaxConcurrency           int             `yaml:"max_concurrency" json:"max_concurrency"`
+	PreflightQuotaCheck      bool            `yaml:"preflight_quota_check" json:"preflight_quota_check"`
 	CodexModel               string          `yaml:"codex_model" json:"codex_model"`
 	CodexImageModel          string          `yaml:"codex_image_model" json:"codex_image_model"`
 	MinFreeMB                int             `yaml:"min_free_mb" json:"min_free_mb"`
@@ -162,6 +164,7 @@ type UpscaleSettings struct {
 	CLIModel        string  `yaml:"cli_model" json:"cli_model"`
 	CLIArgs         string  `yaml:"cli_args" json:"cli_args"`
 	BuiltinSharpen  float64 `yaml:"builtin_sharpen" json:"builtin_sharpen"`
+	MaxConcurrency  int     `yaml:"max_concurrency" json:"max_concurrency"`
 }
 
 type SecuritySettings struct {
@@ -370,9 +373,10 @@ func Load(path string) (*Config, error) {
 		Image: ImageSettings{
 			RetentionDays: 30, CleanupProtectGallery: true, CleanupProtectUserImages: true,
 			PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10,
-			AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: defaultImageModelName, MinFreeMB: 500,
+			AccountConcurrency: 3, AccountRetries: 2, MaxConcurrency: 1000, PreflightQuotaCheck: false,
+			CodexModel: "gpt-6-luna", CodexImageModel: defaultImageModelName, MinFreeMB: 500,
 			Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"},
-			Upscale: UpscaleSettings{Engine: "auto", FallbackBuiltin: true, TimeoutSeconds: 120, CLIModel: "realesrgan-x4plus", BuiltinSharpen: 0.65},
+			Upscale: UpscaleSettings{Engine: "auto", FallbackBuiltin: true, TimeoutSeconds: 120, CLIModel: "realesrgan-x4plus", BuiltinSharpen: 0.65, MaxConcurrency: 0},
 		},
 		Cache:       CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true},
 		ProxyPool:   DefaultProxyPoolSettings(),
@@ -470,6 +474,8 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 		"image_poll_initial_wait_secs": "poll_initial_wait_secs",
 		"image_account_concurrency":    "account_concurrency",
 		"image_account_retries":        "account_retries",
+		"image_max_concurrency":        "max_concurrency",
+		"image_preflight_quota_check":  "preflight_quota_check",
 		"image_codex_model":            "codex_model",
 		"image_codex_image_model":      "codex_image_model",
 		"image_min_free_mb":            "min_free_mb",
@@ -554,9 +560,10 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 		Image: ImageSettings{
 			RetentionDays: 30, CleanupProtectGallery: true, CleanupProtectUserImages: true,
 			PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10,
-			AccountConcurrency: 3, AccountRetries: 2, CodexModel: "gpt-6-luna", CodexImageModel: defaultImageModelName, MinFreeMB: 500,
+			AccountConcurrency: 3, AccountRetries: 2, MaxConcurrency: 1000, PreflightQuotaCheck: false,
+			CodexModel: "gpt-6-luna", CodexImageModel: defaultImageModelName, MinFreeMB: 500,
 			Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"},
-			Upscale: UpscaleSettings{Engine: "auto", FallbackBuiltin: true, TimeoutSeconds: 120, CLIModel: "realesrgan-x4plus", BuiltinSharpen: 0.65},
+			Upscale: UpscaleSettings{Engine: "auto", FallbackBuiltin: true, TimeoutSeconds: 120, CLIModel: "realesrgan-x4plus", BuiltinSharpen: 0.65, MaxConcurrency: 0},
 		},
 		Backup: BackupSettings{
 			Provider: "cloudflare_r2", Prefix: "backups", IntervalMinutes: 360, RotationKeep: 10,
@@ -590,6 +597,8 @@ func (c *Config) publicLocked() map[string]any {
 	result["image_poll_initial_wait_secs"] = c.Image.PollInitialWaitSeconds
 	result["image_account_concurrency"] = c.Image.AccountConcurrency
 	result["image_account_retries"] = c.Image.AccountRetries
+	result["image_max_concurrency"] = c.Image.MaxConcurrency
+	result["image_preflight_quota_check"] = c.Image.PreflightQuotaCheck
 	result["image_codex_model"] = c.Image.CodexModel
 	result["image_codex_image_model"] = c.Image.CodexImageModel
 	result["image_min_free_mb"] = c.Image.MinFreeMB

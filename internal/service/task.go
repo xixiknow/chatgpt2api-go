@@ -167,6 +167,7 @@ func (s *TaskService) runImage(ctx context.Context, identity Identity, task repo
 	callLog := s.ai.logs.NewCallLog(identity, map[string]string{"image_generation": "/api/tasks/image-generation", "image_edit": "/api/tasks/image-edit"}[task.Type], task.Model, task.Type+" ", task.Prompt, started)
 	request.OwnerID = identity.ID
 	request.IsEdit = task.Type == "image_edit"
+	request.ResponseFormat = "url"
 	request.OnProgress = func(stage string) {
 		current, err := s.repo.Task(context.Background(), identity.ID, task.ID)
 		if err == nil && current.Status == "running" {

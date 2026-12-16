@@ -2749,7 +2749,7 @@ const SETTING_TABS = [
   { key: "models", label: "模型配置", fields: ["model_catalog"] },
   { key: "account", label: "账号维护", fields: ["refresh_account_interval_minute", "auto_remove_invalid_accounts", "auto_remove_rate_limited_accounts"] },
   { key: "auth_service", label: "认证服务", fields: ["auth_service", "proxy_pool"] },
-  { key: "image", label: "图片生成", fields: ["base_url", "image_retention_days", "cleanup_protect_gallery", "cleanup_protect_user_images", "image_poll_timeout_secs", "image_account_concurrency", "image_account_retries", "remove_conversation_after_result"] },
+  { key: "image", label: "图片生成", fields: ["base_url", "image_retention_days", "cleanup_protect_gallery", "cleanup_protect_user_images", "image_poll_timeout_secs", "image_account_concurrency", "image_account_retries", "image_max_concurrency", "image_preflight_quota_check", "remove_conversation_after_result"] },
   { key: "upscale", label: "图片超分", fields: ["image_upscale"] },
   { key: "storage", label: "图片存储", fields: ["image_storage"] },
   { key: "security", label: "内容安全", fields: ["security"] },
@@ -2794,6 +2794,7 @@ Alpine.data("settings", () => ({
     { key: "image_poll_timeout_secs", label: "图片轮询超时", desc: "等待单次图片生成结果的最长时间。", unit: "秒" },
     { key: "image_account_concurrency", label: "单账号图片并发", desc: "同一账号同时进行的图片任务数量上限。", unit: "个" },
     { key: "image_account_retries", label: "失败换号重试", desc: "生图失败（内容违规除外）时更换账号重试的次数，0 为不重试。", unit: "次" },
+    { key: "image_max_concurrency", label: "全局生图并发上限", desc: "单实例同时处理的生图上限，超出返回 429 保护延迟；0 为不限制。", unit: "路" },
   ],
   clearanceNumbers: [
     { key: "timeout_sec", label: "获取超时", desc: "单次获取通行凭证允许等待的最长时间。" },
@@ -2828,7 +2829,7 @@ Alpine.data("settings", () => ({
       if (!config.model_catalog.configured && !(config.model_catalog.enabled_models || []).length) {
         config.model_catalog.enabled_models = [...RECOMMENDED_IMAGE_MODELS];
       }
-      config.image_upscale = { engine: "auto", fallback_builtin: true, timeout_secs: 120, cli_model: "realesrgan-x4plus", builtin_sharpen: 0.65, ...(config.image_upscale || {}) };
+      config.image_upscale = { engine: "auto", fallback_builtin: true, timeout_secs: 120, cli_model: "realesrgan-x4plus", builtin_sharpen: 0.65, max_concurrency: 0, ...(config.image_upscale || {}) };
       config.security = { sensitive_words: [], ai_review: { enabled: false, base_url: "", model: "", prompt: "" }, ...(config.security || {}) };
       config.security.ai_review = { enabled: false, base_url: "", model: "", prompt: "", ...(config.security.ai_review || {}) };
       config.backup = { enabled: false, provider: "cloudflare_r2", prefix: "backups", interval_minutes: 360, rotation_keep: 10, encrypt: false, include: { config: true, accounts: true, api_keys: true, conversations: true, gallery: true, cdks: true, logs: false, images: false }, ...(config.backup || {}) };

@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type File struct {
@@ -54,7 +55,10 @@ func (r *Repository) File(ctx context.Context, path string) (File, error) {
 }
 
 func (r *Repository) SaveFile(ctx context.Context, item File) error {
-	return r.db.WithContext(ctx).Where("path = ?", item.Path).Assign(item).FirstOrCreate(&item).Error
+	return r.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "path"}},
+		UpdateAll: true,
+	}).Create(&item).Error
 }
 
 func (r *Repository) DeleteFile(ctx context.Context, path string) error {

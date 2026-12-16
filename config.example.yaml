@@ -126,10 +126,14 @@ image:
   poll_interval_secs: 5
   # 图片任务首轮等待时间（秒）
   poll_initial_wait_secs: 10
-  # 单次图片生成并发账号数
+  # 单账号同时进行的最大生图数
   account_concurrency: 3
   # 生图失败（非内容违规）时更换账号重试的次数
   account_retries: 2
+  # 全局生图并发上限（0 表示不限制，默认 1000，超出返回 HTTP 429）
+  max_concurrency: 1000
+  # 生图选号前是否同步校验上游网页额度（高并发建议保持 false，由后台定时刷新与 429 重试维护）
+  preflight_quota_check: false
   # Codex 线路生图使用的模型
   codex_model: gpt-6-luna
   # Codex 线路画图工具默认模型（当请求模型未指定具体子型号时使用）
@@ -174,6 +178,8 @@ image:
     cli_args: ""
     # 内置引擎 USM 锐化强度（0 ~ 3）
     builtin_sharpen: 0.65
+    # 内置引擎 CPU 超分并发上限（0 为自动按 CPU 核数限制，防止高并发 4K 超分 OOM）
+    max_concurrency: 0
 
 # 内容安全审核配置
 security:

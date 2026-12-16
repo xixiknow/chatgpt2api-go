@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -101,8 +102,22 @@ func (r *Repository) ActiveAccounts(ctx context.Context) ([]Account, error) {
 	return items, err
 }
 
-// NextTextAccount 取最久未使用的可用账号；types 为 nil 表示不限套餐
+// NextTextAccount 取最久未使用的可用账号，并立即推进 last_used_at 以防高并发打向同一账号；types 为 nil 表示不限套餐
 func (r *Repository) NextTextAccount(ctx context.Context, types []string, excludedEmails []string) (Account, error) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if r.db.Dialector.Name() == "postgres" {
+		var item Account
+		query, args := buildPostgresTextAcquireSQL(now, types, excludedEmails)
+		if err := r.db.WithContext(ctx).Raw(query, args...).Scan(&item).Error; err != nil {
+			return Account{}, err
+		}
+		if item.ID == 0 {
+			return Account{}, ErrNotFound
+		}
+		return item, nil
+	}
+	r.textAcquireMu.Lock()
+	defer r.textAcquireMu.Unlock()
 	db := r.db.WithContext(ctx).Where("access_token <> '' AND status NOT IN ?", []string{"禁用", "异常"})
 	if types != nil {
 		db = db.Where("type IN ?", types)
@@ -117,6 +132,8 @@ func (r *Repository) NextTextAccount(ctx context.Context, types []string, exclud
 		}
 		return Account{}, err
 	}
+	_ = r.db.WithContext(ctx).Model(&Account{}).Where("id = ?", item.ID).Update("last_used_at", now).Error
+	item.LastUsedAt = &now
 	return item, nil
 }
 
@@ -218,47 +235,98 @@ func (r *Repository) TouchAccount(ctx context.Context, email string, now string)
 }
 
 func (r *Repository) AcquireImageAccount(ctx context.Context, routes []string, plans []string, concurrency int, attempted map[string]bool) (Account, bool, error) {
-	var candidates []Account
-	db := r.db.WithContext(ctx).Where("status = ? AND quota > 0", "正常")
 	webRoute := slices.Contains(routes, "web")
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	excluded := make([]string, 0, len(attempted))
+	for email := range attempted {
+		excluded = append(excluded, email)
+	}
+
+	// PostgreSQL：单条原子 UPDATE ... FOR UPDATE SKIP LOCKED RETURNING *，零锁冲突且天然支持多副本横向扩展
+	if r.db.Dialector.Name() == "postgres" {
+		query, args := buildPostgresImageAcquireSQL(now, concurrency, webRoute, plans, excluded)
+		var item Account
+		if err := r.db.WithContext(ctx).Raw(query, args...).Scan(&item).Error; err != nil {
+			return Account{}, false, err
+		}
+		if item.ID == 0 {
+			return Account{}, false, nil
+		}
+		return item, true, nil
+	}
+
+	// SQLite / MySQL：在进程内短临界区直接筛选 image_inflight < concurrency 且负载最低的 1 条，消除千并发 O(N^2) 碰撞风暴
+	r.imageAcquireMu.Lock()
+	defer r.imageAcquireMu.Unlock()
+	db := r.db.WithContext(ctx).Where("status = ? AND quota > 0 AND image_inflight < ?", "正常", concurrency)
 	if !webRoute {
 		db = db.Where("is_codex = ?", true)
 	}
 	if len(plans) > 0 {
 		db = db.Where("type IN ?", plans)
 	}
-	if err := db.Select("id", "email").Order("last_used_at ASC, id ASC").Limit(100).Find(&candidates).Error; err != nil {
+	if len(excluded) > 0 {
+		db = db.Where("email NOT IN ?", excluded)
+	}
+	var candidate Account
+	err := db.Order("image_inflight ASC, COALESCE(last_used_at, '') ASC, id ASC").Limit(1).Take(&candidate).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return Account{}, false, nil
+	}
+	if err != nil {
 		return Account{}, false, err
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	for _, candidate := range candidates {
-		if attempted[*candidate.Email] {
-			continue
-		}
-		claim := r.db.WithContext(ctx).Model(&Account{}).Where(
-			"id = ? AND status = ? AND quota > 0 AND image_inflight < ?",
-			candidate.ID, "正常", concurrency,
-		)
-		if !webRoute {
-			claim = claim.Where("is_codex = ?", true)
-		}
-		if len(plans) > 0 {
-			claim = claim.Where("type IN ?", plans)
-		}
-		result := claim.Updates(map[string]any{"image_inflight": gorm.Expr("image_inflight + ?", 1), "last_used_at": now})
-		if result.Error != nil {
-			return Account{}, false, result.Error
-		}
-		if result.RowsAffected == 0 {
-			continue
-		}
-		item, err := r.AccountByID(ctx, candidate.ID)
-		if err != nil {
-			return Account{}, false, err
-		}
-		return item, true, nil
+	result := r.db.WithContext(ctx).Model(&Account{}).Where(
+		"id = ? AND status = ? AND quota > 0 AND image_inflight < ?",
+		candidate.ID, "正常", concurrency,
+	).Updates(map[string]any{
+		"image_inflight": gorm.Expr("image_inflight + ?", 1),
+		"last_used_at":   now,
+	})
+	if result.Error != nil {
+		return Account{}, false, result.Error
 	}
-	return Account{}, false, nil
+	if result.RowsAffected == 0 {
+		return Account{}, false, nil
+	}
+	candidate.ImageInflight++
+	candidate.LastUsedAt = &now
+	return candidate, true, nil
+}
+
+func buildPostgresImageAcquireSQL(now string, concurrency int, webRoute bool, plans []string, excluded []string) (string, []any) {
+	var b strings.Builder
+	args := []any{now, "正常", concurrency}
+	b.WriteString("UPDATE accounts SET image_inflight = image_inflight + 1, last_used_at = ? WHERE id = (SELECT id FROM accounts WHERE status = ? AND quota > 0 AND image_inflight < ?")
+	if !webRoute {
+		b.WriteString(" AND is_codex = true")
+	}
+	if len(plans) > 0 {
+		b.WriteString(" AND type IN ?")
+		args = append(args, plans)
+	}
+	if len(excluded) > 0 {
+		b.WriteString(" AND email NOT IN ?")
+		args = append(args, excluded)
+	}
+	b.WriteString(" ORDER BY image_inflight ASC, COALESCE(last_used_at, '') ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *")
+	return b.String(), args
+}
+
+func buildPostgresTextAcquireSQL(now string, types []string, excluded []string) (string, []any) {
+	var b strings.Builder
+	args := []any{now, []string{"禁用", "异常"}}
+	b.WriteString("UPDATE accounts SET last_used_at = ? WHERE id = (SELECT id FROM accounts WHERE access_token <> '' AND status NOT IN ?")
+	if types != nil {
+		b.WriteString(" AND type IN ?")
+		args = append(args, types)
+	}
+	if len(excluded) > 0 {
+		b.WriteString(" AND email NOT IN ?")
+		args = append(args, excluded)
+	}
+	b.WriteString(" ORDER BY COALESCE(last_used_at, '') ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *")
+	return b.String(), args
 }
 
 // ImageAccountAvailable 判断是否还有本次请求未尝试过、当前可用的图片账号。
@@ -287,6 +355,13 @@ func (r *Repository) ImageAccountAvailable(ctx context.Context, routes []string,
 }
 
 func (r *Repository) ReleaseImageAccount(ctx context.Context, email string, success bool, now string) (Account, error) {
+	if err := r.ReleaseImageAccountNoFetch(ctx, email, success, now); err != nil {
+		return Account{}, err
+	}
+	return r.AccountByEmail(ctx, email)
+}
+
+func (r *Repository) ReleaseImageAccountNoFetch(ctx context.Context, email string, success bool, now string) error {
 	values := map[string]any{
 		"image_inflight": gorm.Expr("CASE WHEN image_inflight > 0 THEN image_inflight - 1 ELSE 0 END"),
 		"last_used_at":   now,
@@ -301,12 +376,12 @@ func (r *Repository) ReleaseImageAccount(ctx context.Context, email string, succ
 	}
 	result := r.db.WithContext(ctx).Model(&Account{}).Where("email = ?", email).Updates(values)
 	if result.Error != nil {
-		return Account{}, result.Error
+		return result.Error
 	}
 	if result.RowsAffected == 0 {
-		return Account{}, ErrNotFound
+		return ErrNotFound
 	}
-	return r.AccountByEmail(ctx, email)
+	return nil
 }
 
 func (r *Repository) ReleaseImageAccountByID(ctx context.Context, id int64) error {

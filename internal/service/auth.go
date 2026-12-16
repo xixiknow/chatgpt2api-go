@@ -116,11 +116,18 @@ type KeyGroupView struct {
 }
 
 type AuthService struct {
-	repo     *repository.Repository
-	adminKey string
-	mu       sync.RWMutex
-	quotaMu  sync.Mutex
-	keys     map[string]cachedKey
+	repo       *repository.Repository
+	adminKey   string
+	mu         sync.RWMutex
+	keys       map[string]cachedKey
+	groups     map[string]cachedGroup
+	keyLocksMu sync.Mutex
+	keyLocks   map[string]*sync.Mutex
+	touchMu    sync.Mutex
+	dirtyTouch map[string]time.Time
+	touchStop  chan struct{}
+	touchDone  chan struct{}
+	closeOnce  sync.Once
 }
 
 type cachedKey struct {
@@ -128,8 +135,78 @@ type cachedKey struct {
 	expiresAt time.Time
 }
 
+type cachedGroup struct {
+	item      repository.KeyGroup
+	found     bool
+	expiresAt time.Time
+}
+
 func NewAuthService(repo *repository.Repository, adminKey string) *AuthService {
-	return &AuthService{repo: repo, adminKey: adminKey, keys: map[string]cachedKey{}}
+	s := &AuthService{
+		repo:       repo,
+		adminKey:   adminKey,
+		keys:       map[string]cachedKey{},
+		groups:     map[string]cachedGroup{},
+		keyLocks:   map[string]*sync.Mutex{},
+		dirtyTouch: map[string]time.Time{},
+		touchStop:  make(chan struct{}),
+		touchDone:  make(chan struct{}),
+	}
+	go s.touchLoop()
+	return s
+}
+
+func (s *AuthService) keyQuotaLock(id string) *sync.Mutex {
+	s.keyLocksMu.Lock()
+	mu, ok := s.keyLocks[id]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.keyLocks[id] = mu
+	}
+	s.keyLocksMu.Unlock()
+	return mu
+}
+
+func (s *AuthService) touchLoop() {
+	defer close(s.touchDone)
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			s.FlushTouches()
+		case <-s.touchStop:
+			s.FlushTouches()
+			return
+		}
+	}
+}
+
+func (s *AuthService) scheduleTouch(id string, now time.Time) {
+	s.touchMu.Lock()
+	s.dirtyTouch[id] = now
+	s.touchMu.Unlock()
+}
+
+func (s *AuthService) FlushTouches() {
+	s.touchMu.Lock()
+	if len(s.dirtyTouch) == 0 {
+		s.touchMu.Unlock()
+		return
+	}
+	batch := s.dirtyTouch
+	s.dirtyTouch = make(map[string]time.Time, len(batch))
+	s.touchMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = s.repo.BatchTouchAPIKeys(ctx, batch)
+}
+
+func (s *AuthService) Close() {
+	s.closeOnce.Do(func() {
+		close(s.touchStop)
+		<-s.touchDone
+	})
 }
 
 func (s *AuthService) apiKey(ctx context.Context, key string) (repository.APIKey, error) {
@@ -149,9 +226,28 @@ func (s *AuthService) apiKey(ctx context.Context, key string) (repository.APIKey
 	return item, nil
 }
 
+func (s *AuthService) keyGroup(ctx context.Context, groupID string) (repository.KeyGroup, bool) {
+	s.mu.RLock()
+	cached, ok := s.groups[groupID]
+	s.mu.RUnlock()
+	if ok && time.Now().Before(cached.expiresAt) {
+		return cached.item, cached.found
+	}
+	group, err := s.repo.KeyGroupByID(ctx, groupID)
+	found := err == nil
+	if err != nil && !errors.Is(err, repository.ErrNotFound) {
+		return repository.KeyGroup{}, false
+	}
+	s.mu.Lock()
+	s.groups[groupID] = cachedGroup{item: group, found: found, expiresAt: time.Now().Add(30 * time.Second)}
+	s.mu.Unlock()
+	return group, found
+}
+
 func (s *AuthService) clearKeys() {
 	s.mu.Lock()
 	clear(s.keys)
+	clear(s.groups)
 	s.mu.Unlock()
 }
 
@@ -171,9 +267,7 @@ func (s *AuthService) Authenticate(ctx context.Context, authorization string, to
 		return Identity{}, err
 	}
 	if touch {
-		if err := s.repo.TouchAPIKey(ctx, item.ID, time.Now().UTC()); err != nil {
-			return Identity{}, err
-		}
+		s.scheduleTouch(item.ID, time.Now().UTC())
 	}
 	tier := normalizeTier(item.Tier)
 	ident := Identity{
@@ -182,8 +276,7 @@ func (s *AuthService) Authenticate(ctx context.Context, authorization string, to
 		GroupID: strings.TrimSpace(item.GroupID), ImageMode: "native",
 	}
 	if ident.GroupID != "" {
-		group, gErr := s.repo.KeyGroupByID(ctx, ident.GroupID)
-		if gErr == nil {
+		if group, found := s.keyGroup(ctx, ident.GroupID); found {
 			if !group.Enabled {
 				return Identity{}, ErrUnauthorized
 			}
@@ -213,8 +306,9 @@ func (s *AuthService) Me(ctx context.Context, id Identity) (map[string]any, erro
 			},
 		}, nil
 	}
-	s.quotaMu.Lock()
-	defer s.quotaMu.Unlock()
+	kmu := s.keyQuotaLock(id.ID)
+	kmu.Lock()
+	defer kmu.Unlock()
 	item, err := s.repo.APIKeyByID(ctx, id.ID)
 	if err != nil {
 		return nil, err
@@ -238,13 +332,22 @@ func (s *AuthService) ConsumeQuota(ctx context.Context, id Identity, kind string
 	if s == nil || id.Role == "admin" || count <= 0 {
 		return nil
 	}
-	s.quotaMu.Lock()
-	defer s.quotaMu.Unlock()
+	now := time.Now()
+	day := now.Format("2006-01-02")
+	month := now.Format("2006-01")
+	if ok, err := s.repo.ConsumeAPIKeyQuotaFast(ctx, id.ID, kind, count, day, month); err != nil {
+		return err
+	} else if ok {
+		return nil
+	}
+	kmu := s.keyQuotaLock(id.ID)
+	kmu.Lock()
+	defer kmu.Unlock()
 	item, err := s.repo.APIKeyByID(ctx, id.ID)
 	if err != nil {
 		return err
 	}
-	rolloverQuota(&item, time.Now())
+	rolloverQuota(&item, now)
 	switch kind {
 	case "image":
 		if !item.ImageDailyUnlimited && item.ImageDailyUsed+count > item.ImageDailyQuota {
@@ -273,9 +376,7 @@ func (s *AuthService) ConsumeQuota(ctx context.Context, id Identity, kind string
 		item.ChatMonthlyUsed += count
 		item.ChatTotalUsed += count
 	}
-	err = s.repo.SaveAPIKey(ctx, item)
-	s.clearKeys()
-	return err
+	return s.repo.SaveAPIKey(ctx, item)
 }
 
 // RefundQuota refunds pre-deducted quota on upstream failure or task cancellation.
@@ -283,13 +384,20 @@ func (s *AuthService) RefundQuota(ctx context.Context, id Identity, kind string,
 	if s == nil || id.Role == "admin" || count <= 0 {
 		return
 	}
-	s.quotaMu.Lock()
-	defer s.quotaMu.Unlock()
+	now := time.Now()
+	day := now.Format("2006-01-02")
+	month := now.Format("2006-01")
+	if ok, err := s.repo.RefundAPIKeyQuotaFast(ctx, id.ID, kind, count, day, month); err == nil && ok {
+		return
+	}
+	kmu := s.keyQuotaLock(id.ID)
+	kmu.Lock()
+	defer kmu.Unlock()
 	item, err := s.repo.APIKeyByID(ctx, id.ID)
 	if err != nil {
 		return
 	}
-	rolloverQuota(&item, time.Now())
+	rolloverQuota(&item, now)
 	switch kind {
 	case "image":
 		item.ImageDailyUsed = max(0, item.ImageDailyUsed-count)
@@ -301,7 +409,6 @@ func (s *AuthService) RefundQuota(ctx context.Context, id Identity, kind string,
 		item.ChatTotalUsed = max(0, item.ChatTotalUsed-count)
 	}
 	_ = s.repo.SaveAPIKey(ctx, item)
-	s.clearKeys()
 }
 
 func (s *AuthService) List(ctx context.Context) ([]repository.APIKey, error) {
@@ -380,8 +487,9 @@ func (s *AuthService) Update(ctx context.Context, id string, name *string, enabl
 }
 
 func (s *AuthService) UpdateFull(ctx context.Context, id string, in UpdateKeyInput) (repository.APIKey, error) {
-	s.quotaMu.Lock()
-	defer s.quotaMu.Unlock()
+	kmu := s.keyQuotaLock(id)
+	kmu.Lock()
+	defer kmu.Unlock()
 	item, err := s.repo.APIKeyByID(ctx, id)
 	if err != nil {
 		return repository.APIKey{}, err

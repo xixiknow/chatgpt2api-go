@@ -62,6 +62,94 @@ func (r *Repository) TouchAPIKey(ctx context.Context, id string, usedAt time.Tim
 	return r.db.WithContext(ctx).Model(&APIKey{}).Where("id = ?", id).Update("last_used_at", usedAt).Error
 }
 
+func (r *Repository) BatchTouchAPIKeys(ctx context.Context, touches map[string]time.Time) error {
+	if len(touches) == 0 {
+		return nil
+	}
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for id, usedAt := range touches {
+			if err := tx.Model(&APIKey{}).Where("id = ?", id).Update("last_used_at", usedAt).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// ConsumeAPIKeyQuotaFast attempts a single atomic conditional UPDATE when quota_day and quota_month already match.
+// Returns (true, nil) on success, (false, nil) when rollover or quota rejection needs detailed inspection.
+func (r *Repository) ConsumeAPIKeyQuotaFast(ctx context.Context, id string, kind string, count int, day string, month string) (bool, error) {
+	if count <= 0 {
+		return true, nil
+	}
+	var prefix string
+	switch kind {
+	case "image":
+		prefix = "image"
+	case "chat":
+		prefix = "chat"
+	default:
+		return true, nil
+	}
+	dailyUsed := prefix + "_daily_used"
+	dailyQuota := prefix + "_daily_quota"
+	dailyUnl := prefix + "_daily_unlimited"
+	monthlyUsed := prefix + "_monthly_used"
+	monthlyQuota := prefix + "_monthly_quota"
+	monthlyUnl := prefix + "_monthly_unlimited"
+	totalUsed := prefix + "_total_used"
+	totalQuota := prefix + "_total_quota"
+	totalUnl := prefix + "_total_unlimited"
+
+	where := "id = ? AND quota_day = ? AND quota_month = ? AND (" +
+		dailyUnl + " = ? OR " + dailyUsed + " + ? <= " + dailyQuota + ") AND (" +
+		monthlyUnl + " = ? OR " + monthlyUsed + " + ? <= " + monthlyQuota + ") AND (" +
+		totalUnl + " = ? OR " + totalUsed + " + ? <= " + totalQuota + ")"
+
+	result := r.db.WithContext(ctx).Model(&APIKey{}).
+		Where(where, id, day, month, true, count, true, count, true, count).
+		Updates(map[string]any{
+			dailyUsed:   gorm.Expr(dailyUsed+" + ?", count),
+			monthlyUsed: gorm.Expr(monthlyUsed+" + ?", count),
+			totalUsed:   gorm.Expr(totalUsed+" + ?", count),
+		})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected > 0, nil
+}
+
+// RefundAPIKeyQuotaFast atomically decrements used quota when quota_day and quota_month match.
+func (r *Repository) RefundAPIKeyQuotaFast(ctx context.Context, id string, kind string, count int, day string, month string) (bool, error) {
+	if count <= 0 {
+		return true, nil
+	}
+	var prefix string
+	switch kind {
+	case "image":
+		prefix = "image"
+	case "chat":
+		prefix = "chat"
+	default:
+		return true, nil
+	}
+	dailyUsed := prefix + "_daily_used"
+	monthlyUsed := prefix + "_monthly_used"
+	totalUsed := prefix + "_total_used"
+
+	result := r.db.WithContext(ctx).Model(&APIKey{}).
+		Where("id = ? AND quota_day = ? AND quota_month = ?", id, day, month).
+		Updates(map[string]any{
+			dailyUsed:   gorm.Expr("CASE WHEN "+dailyUsed+" > ? THEN "+dailyUsed+" - ? ELSE 0 END", count, count),
+			monthlyUsed: gorm.Expr("CASE WHEN "+monthlyUsed+" > ? THEN "+monthlyUsed+" - ? ELSE 0 END", count, count),
+			totalUsed:   gorm.Expr("CASE WHEN "+totalUsed+" > ? THEN "+totalUsed+" - ? ELSE 0 END", count, count),
+		})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected > 0, nil
+}
+
 func (r *Repository) APIKeys(ctx context.Context, role string) ([]APIKey, error) {
 	var items []APIKey
 	err := r.db.WithContext(ctx).Where("role = ?", role).Order("created_at").Find(&items).Error
