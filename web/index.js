@@ -1357,7 +1357,7 @@ Alpine.data("accounts", () => {
     edit: { open: false, account: null, status: "", proxy: "", proxy_id: "", password: "", mfa_secret: "", auth_mode: "", clear_relogin_pause: false, saving: false, testing: false },
     imp: {
       open: false, method: "menu", tokens: "", session: "", codex: "", email: "", oauth: null, callback: "", starting: false, submitting: false,
-      credMode: "codex", credPolicy: "auto", credProxyId: "", credBatch: false, credEmail: "", credPassword: "", credShowPass: false, credMfa: "", credLines: "", credJob: null, credLastItems: [],
+      credMode: "codex", credPolicy: "auto", credProxyId: "", credBatch: false, credEmail: "", credPassword: "", credShowPass: false, credMfa: "", credLines: "",
     },
     proxyPoolItems: [],
     authServiceReady: null,
@@ -1370,8 +1370,27 @@ Alpine.data("accounts", () => {
     serverForm: { open: false },
     browser: { open: false, kind: "cpa", source: null, rows: [], selected: [], query: "", page: 1, size: 50, starting: false },
 
+    _onCredJobsChanged: null,
+    _onOpenCredImport: null,
+
     init() {
       this.loadAccounts();
+      const credStore = Alpine.store("credJobs");
+      credStore.sync();
+      this._onCredJobsChanged = () => {
+        if (this.tab === "accounts") this.loadAccounts();
+      };
+      this._onOpenCredImport = () => {
+        this.tab = "accounts";
+        this.openImport();
+        this.selectImportMethod("credentials");
+      };
+      addEventListener("cred-jobs-changed", this._onCredJobsChanged);
+      addEventListener("open-cred-import", this._onOpenCredImport);
+      if (credStore.pendingReopenImport) {
+        credStore.pendingReopenImport = false;
+        this._onOpenCredImport();
+      }
       this.$watch("tab", (tab) => {
         Object.values(timers).forEach(clearTimeout);
         tab === "accounts" ? this.loadAccounts() : this.loadSources(tab);
@@ -1383,6 +1402,8 @@ Alpine.data("accounts", () => {
 
     destroy() {
       Object.values(timers).forEach(clearTimeout);
+      if (this._onCredJobsChanged) removeEventListener("cred-jobs-changed", this._onCredJobsChanged);
+      if (this._onOpenCredImport) removeEventListener("open-cred-import", this._onOpenCredImport);
     },
 
     /* ---------- 账号 ---------- */
@@ -1587,22 +1608,19 @@ Alpine.data("accounts", () => {
     },
 
     openImport() {
-      clearTimeout(timers.credJob);
       this.imp = {
         open: true, method: "menu", tokens: "", session: "", codex: "", email: "", oauth: null, callback: "", starting: false, submitting: false,
         credMode: this.authServiceDefaults.default_mode || "codex",
         credPolicy: this.authServiceDefaults.workspace_policy || "auto",
-        credProxyId: "", credBatch: false, credEmail: "", credPassword: "", credShowPass: false, credMfa: "", credLines: "", credJob: null, credLastItems: [],
+        credProxyId: "", credBatch: false, credEmail: "", credPassword: "", credShowPass: false, credMfa: "", credLines: "",
       };
     },
 
     closeImport() {
-      clearTimeout(timers.credJob);
       this.imp.open = false;
       this.imp.credPassword = "";
       this.imp.credMfa = "";
       this.imp.credLines = "";
-      this.imp.credLastItems = [];
     },
 
     async selectImportMethod(method) {
@@ -1648,19 +1666,6 @@ Alpine.data("accounts", () => {
       return Boolean(this.imp.credEmail.trim().includes("@") && this.imp.credPassword);
     },
 
-    get failedCredItems() {
-      if (!this.imp.credJob || !this.imp.credLastItems.length) return [];
-      return this.imp.credJob.items
-        .filter((row) => row.status === "failed" || row.status === "canceled")
-        .map((row) => this.imp.credLastItems[row.index])
-        .filter(Boolean);
-    },
-
-    credJobStatusLabel: (s) => ({ running: "执行中", completed: "已完成", failed: "失败", canceled: "已取消" }[s] || s),
-    credJobStatusBadge: (s) => ({ running: "badge-info", completed: "badge-success", failed: "badge-error", canceled: "badge-warning" }[s] || ""),
-    credItemLabel: (s) => ({ queued: "排队中", running: "登录中", succeeded: "已入池", failed: "失败", canceled: "已取消" }[s] || s),
-    credItemBadge: (s) => ({ queued: "", running: "badge-info", succeeded: "badge-success", failed: "badge-error", canceled: "badge-warning" }[s] || ""),
-
     async readCredTxt(event) {
       const file = event.target.files[0];
       event.target.value = "";
@@ -1669,69 +1674,25 @@ Alpine.data("accounts", () => {
       this.imp.credLines = [this.imp.credLines, text].filter(Boolean).join("\n");
     },
 
-    async startCredImport(overrideItems = null) {
-      const items = overrideItems || (this.imp.credBatch
+    async startCredImport() {
+      const items = this.imp.credBatch
         ? this.parsedCredItems.valid
-        : [{ email: this.imp.credEmail.trim(), password: this.imp.credPassword, mfa_secret: this.imp.credMfa.trim() }]);
+        : [{ email: this.imp.credEmail.trim(), password: this.imp.credPassword, mfa_secret: this.imp.credMfa.trim() }];
       if (!items.length) return;
       this.imp.submitting = true;
-      this.imp.credLastItems = items;
       try {
-        const { job } = await api("/api/accounts/import/credentials/jobs", {
-          method: "POST",
-          body: {
-            mode: this.imp.credMode,
-            workspace_policy: this.imp.credPolicy,
-            proxy_id: this.imp.credProxyId,
-            items,
-          },
+        await Alpine.store("credJobs").start({
+          mode: this.imp.credMode,
+          workspace_policy: this.imp.credPolicy,
+          proxy_id: this.imp.credProxyId,
+          items,
         });
-        this.imp.credJob = job;
-        this.pollCredJob();
+        this.closeImport();
       } catch (error) {
         toast(error.message);
       } finally {
         this.imp.submitting = false;
       }
-    },
-
-    pollCredJob() {
-      clearTimeout(timers.credJob);
-      const job = this.imp.credJob;
-      if (!job || job.status !== "running") return;
-      timers.credJob = setTimeout(async () => {
-        try {
-          const res = await api(`/api/accounts/import/credentials/jobs/${job.id}`);
-          this.imp.credJob = res.job;
-          if (res.job.status === "running") {
-            this.pollCredJob();
-          } else {
-            await this.loadAccounts();
-            toast(`账密导入结束：成功 ${res.job.succeeded}，失败 ${res.job.failed}`, res.job.failed ? "error" : "info");
-          }
-        } catch (error) {
-          toast(error.message);
-        }
-      }, 1000);
-    },
-
-    async cancelCredImport() {
-      const job = this.imp.credJob;
-      if (!job) return;
-      try {
-        const res = await api(`/api/accounts/import/credentials/jobs/${job.id}`, { method: "DELETE" });
-        this.imp.credJob = res.job;
-        clearTimeout(timers.credJob);
-        await this.loadAccounts();
-      } catch (error) {
-        toast(error.message);
-      }
-    },
-
-    retryFailedCredImport() {
-      const failed = this.failedCredItems;
-      if (!failed.length) return;
-      this.startCredImport(failed);
     },
 
     gotoSource(tab) {
@@ -3780,7 +3741,308 @@ Alpine.store("app", {
     session.clear();
     this.session = null;
     this.me = null;
+    Alpine.store("credJobs").reset();
     navigate("/login");
+  },
+});
+
+const CRED_JOB_STATUS_LABEL = { running: "执行中", completed: "已完成", failed: "失败", canceled: "已取消" };
+const CRED_JOB_STATUS_BADGE = { running: "badge-info", completed: "badge-success", failed: "badge-error", canceled: "badge-warning" };
+const CRED_ITEM_LABEL = { queued: "排队中", running: "登录中", succeeded: "已入池", failed: "失败", canceled: "已取消" };
+const CRED_ITEM_BADGE = { queued: "", running: "badge-info", succeeded: "badge-success", failed: "badge-error", canceled: "badge-warning" };
+
+Alpine.store("credJobs", {
+  jobs: [],
+  activeId: "",
+  modalOpen: false,
+  filterStatus: "all",
+  dismissed: {},
+  canceling: {},
+  metaByJob: {},
+  pollTimer: null,
+  synced: false,
+  lastStatusByJob: {},
+  lastSucceededByJob: {},
+  lastNotifyAt: 0,
+  pendingReopenImport: false,
+
+  statusLabel: (s) => CRED_JOB_STATUS_LABEL[s] || s,
+  statusBadge: (s) => CRED_JOB_STATUS_BADGE[s] || "",
+  itemLabel: (s) => CRED_ITEM_LABEL[s] || s,
+  itemBadge: (s) => CRED_ITEM_BADGE[s] || "",
+  progress: (job) => (job?.total ? Math.round((job.completed / job.total) * 100) : 0),
+
+  get runningJobs() {
+    return this.jobs.filter((j) => j.status === "running");
+  },
+
+  get visibleJobs() {
+    return this.jobs.filter((j) => j.status === "running" || !this.dismissed[j.id]);
+  },
+
+  get primaryJob() {
+    return this.runningJobs[0] || this.visibleJobs[0] || null;
+  },
+
+  get activeJob() {
+    return this.jobs.find((j) => j.id === this.activeId) || this.visibleJobs[0] || this.jobs[0] || null;
+  },
+
+  get activeStats() {
+    const items = this.activeJob?.items || [];
+    let running = 0;
+    let queued = 0;
+    for (const row of items) {
+      if (row.status === "running") running++;
+      else if (row.status === "queued") queued++;
+    }
+    return { running, queued };
+  },
+
+  get filteredActiveItems() {
+    const items = this.activeJob?.items || [];
+    if (this.filterStatus === "running") return items.filter((r) => r.status === "running" || r.status === "queued");
+    if (this.filterStatus === "succeeded") return items.filter((r) => r.status === "succeeded");
+    if (this.filterStatus === "failed") return items.filter((r) => r.status === "failed" || r.status === "canceled");
+    return items;
+  },
+
+  get failedRetryItems() {
+    const job = this.activeJob;
+    if (!job) return [];
+    const meta = this.metaByJob[job.id];
+    if (!meta?.items?.length) return [];
+    return (job.items || [])
+      .filter((row) => row.status === "failed" || row.status === "canceled")
+      .map((row) => meta.items[row.index])
+      .filter(Boolean);
+  },
+
+  activeSummary(job) {
+    if (!job) return "";
+    if (job.status === "running") {
+      const active = (job.items || []).filter((r) => r.status === "running");
+      if (active.length) {
+        const first = active[0];
+        const stage = first.stage_label || first.stage || "登录中";
+        return active.length > 1 ? `并行 ${active.length} 个 · ${stage}（${first.email}）` : `${stage} · ${first.email}`;
+      }
+      return `排队中 · 已完成 ${job.completed}/${job.total}`;
+    }
+    return `成功 ${job.succeeded} · 失败 ${job.failed}${job.canceled ? ` · 取消 ${job.canceled}` : ""}`;
+  },
+
+  upsertJob(job) {
+    if (!job?.id) return;
+    const idx = this.jobs.findIndex((j) => j.id === job.id);
+    if (idx >= 0) {
+      const next = [...this.jobs];
+      next[idx] = job;
+      this.jobs = next;
+    } else {
+      this.jobs = [job, ...this.jobs];
+    }
+  },
+
+  notifyAccounts(force = false) {
+    const now = Date.now();
+    if (!force && now - this.lastNotifyAt < 3000) return;
+    this.lastNotifyAt = now;
+    dispatchEvent(new CustomEvent("cred-jobs-changed"));
+  },
+
+  async sync() {
+    if (!Alpine.store("app").admin) return;
+    try {
+      const res = await api("/api/accounts/import/credentials/jobs");
+      const list = Array.isArray(res?.jobs) ? res.jobs : [];
+      const nextDismissed = { ...this.dismissed };
+      let anyFinished = false;
+      for (const job of list) {
+        const known = Object.prototype.hasOwnProperty.call(this.lastStatusByJob, job.id);
+        const prevStatus = this.lastStatusByJob[job.id];
+        if (!known && job.status !== "running") {
+          nextDismissed[job.id] = true;
+        } else if (known && prevStatus === "running" && job.status !== "running") {
+          anyFinished = true;
+          toast(`账密导入结束：成功 ${job.succeeded}，失败 ${job.failed}${job.canceled ? `，取消 ${job.canceled}` : ""}`, job.failed ? "error" : "info");
+        }
+        this.lastStatusByJob[job.id] = job.status;
+        this.lastSucceededByJob[job.id] = job.succeeded;
+      }
+      this.dismissed = nextDismissed;
+      this.jobs = list;
+      this.synced = true;
+      if (this.activeId && !list.some((j) => j.id === this.activeId)) {
+        this.activeId = this.primaryJob?.id || list[0]?.id || "";
+      }
+      if (anyFinished) this.notifyAccounts(true);
+      this.schedulePoll();
+    } catch {
+      // 忽略静默同步错误
+    }
+  },
+
+  async start({ mode, workspace_policy, proxy_id, items }) {
+    const { job } = await api("/api/accounts/import/credentials/jobs", {
+      method: "POST",
+      body: { mode, workspace_policy, proxy_id, items },
+    });
+    this.metaByJob[job.id] = { mode, workspace_policy, proxy_id, items };
+    this.lastStatusByJob[job.id] = job.status;
+    this.lastSucceededByJob[job.id] = job.succeeded;
+    const nextDismissed = { ...this.dismissed };
+    delete nextDismissed[job.id];
+    this.dismissed = nextDismissed;
+    this.upsertJob(job);
+    this.activeId = job.id;
+    this.filterStatus = "all";
+    this.modalOpen = true;
+    this.schedulePoll();
+    return job;
+  },
+
+  schedulePoll() {
+    clearTimeout(this.pollTimer);
+    this.pollTimer = null;
+    if (!Alpine.store("app").admin || !this.runningJobs.length) return;
+    this.pollTimer = setTimeout(() => this.pollTick(), 1200);
+  },
+
+  async pollTick() {
+    this.pollTimer = null;
+    if (!Alpine.store("app").admin) return;
+    const targets = this.runningJobs.map((j) => j.id);
+    if (!targets.length) return;
+    let anyFinished = false;
+    let anySucceededDelta = false;
+    await Promise.all(targets.map(async (id) => {
+      try {
+        const { job } = await api(`/api/accounts/import/credentials/jobs/${id}`);
+        const prevStatus = this.lastStatusByJob[id];
+        const prevSucceeded = this.lastSucceededByJob[id] ?? 0;
+        this.upsertJob(job);
+        this.lastStatusByJob[id] = job.status;
+        this.lastSucceededByJob[id] = job.succeeded;
+        if (job.succeeded > prevSucceeded) anySucceededDelta = true;
+        if (prevStatus === "running" && job.status !== "running") {
+          anyFinished = true;
+          toast(`账密导入结束：成功 ${job.succeeded}，失败 ${job.failed}${job.canceled ? `，取消 ${job.canceled}` : ""}`, job.failed ? "error" : "info");
+        }
+      } catch {
+        // 单次轮询失败时等待下次重试
+      }
+    }));
+    if (anyFinished) this.notifyAccounts(true);
+    else if (anySucceededDelta) this.notifyAccounts(false);
+    this.schedulePoll();
+  },
+
+  async openJob(id) {
+    const targetId = id || this.primaryJob?.id || this.jobs[0]?.id || "";
+    if (!targetId) return;
+    this.activeId = targetId;
+    this.filterStatus = "all";
+    this.modalOpen = true;
+    await this.refreshJob(targetId);
+  },
+
+  async selectJob(id) {
+    if (!id) return;
+    this.activeId = id;
+    this.filterStatus = "all";
+    await this.refreshJob(id);
+  },
+
+  async refreshJob(id) {
+    if (!id || !Alpine.store("app").admin) return;
+    try {
+      const { job } = await api(`/api/accounts/import/credentials/jobs/${id}`);
+      this.upsertJob(job);
+      this.lastStatusByJob[id] = job.status;
+      this.lastSucceededByJob[id] = job.succeeded;
+      this.schedulePoll();
+    } catch {
+      // 忽略已过期任务
+    }
+  },
+
+  closeModal() {
+    this.modalOpen = false;
+  },
+
+  dismiss(id) {
+    const job = this.jobs.find((j) => j.id === id);
+    if (!job || job.status === "running") return;
+    this.dismissed = { ...this.dismissed, [id]: true };
+  },
+
+  async cancel(id) {
+    const job = this.jobs.find((j) => j.id === id);
+    if (!job || job.status !== "running") return;
+    const confirmed = await confirmDialog({
+      title: "取消账密登录任务",
+      text: "已入池的账号会保留，尚未完成的账号将停止登录。",
+      ok: "取消任务",
+    });
+    if (!confirmed) return;
+    this.canceling = { ...this.canceling, [id]: true };
+    try {
+      const { job: updated } = await api(`/api/accounts/import/credentials/jobs/${id}`, { method: "DELETE" });
+      this.upsertJob(updated);
+      this.lastStatusByJob[id] = updated.status;
+      this.lastSucceededByJob[id] = updated.succeeded;
+      this.notifyAccounts(true);
+      this.schedulePoll();
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      const next = { ...this.canceling };
+      delete next[id];
+      this.canceling = next;
+    }
+  },
+
+  async retryFailed(id) {
+    const meta = this.metaByJob[id];
+    const items = this.failedRetryItems;
+    if (!meta || !items.length) return;
+    try {
+      await this.start({
+        mode: meta.mode,
+        workspace_policy: meta.workspace_policy,
+        proxy_id: meta.proxy_id,
+        items,
+      });
+    } catch (error) {
+      toast(error.message);
+    }
+  },
+
+  continueImport() {
+    this.modalOpen = false;
+    if (Alpine.store("app").path === "/accounts") {
+      dispatchEvent(new CustomEvent("open-cred-import"));
+    } else {
+      this.pendingReopenImport = true;
+      navigate("/accounts");
+    }
+  },
+
+  reset() {
+    clearTimeout(this.pollTimer);
+    this.pollTimer = null;
+    this.jobs = [];
+    this.activeId = "";
+    this.modalOpen = false;
+    this.filterStatus = "all";
+    this.dismissed = {};
+    this.canceling = {};
+    this.metaByJob = {};
+    this.synced = false;
+    this.lastStatusByJob = {};
+    this.lastSucceededByJob = {};
+    this.pendingReopenImport = false;
   },
 });
 
@@ -3883,6 +4145,7 @@ function navigate(target, replace = false) {
   app.bare = bare;
   document.getElementById("view").innerHTML = document.getElementById(`page-${page}`).innerHTML;
   document.getElementById("view").scrollTop = 0;
+  if (app.admin && !Alpine.store("credJobs").synced) Alpine.store("credJobs").sync();
 }
 
 document.addEventListener("click", (event) => {

@@ -184,12 +184,28 @@ func (s *CredentialImportService) StartJob(ctx context.Context, req CredentialIm
 	s.jobsMu.Lock()
 	s.jobs[jobID] = job
 	s.jobOrder = append(s.jobOrder, jobID)
-	for len(s.jobOrder) > maxStoredJobs {
-		oldest := s.jobOrder[0]
-		s.jobOrder = s.jobOrder[1:]
-		if oldJob, ok := s.jobs[oldest]; ok && oldJob.snapshot.Status != "running" {
-			delete(s.jobs, oldest)
+	if len(s.jobOrder) > maxStoredJobs {
+		kept := make([]string, 0, len(s.jobOrder))
+		excess := len(s.jobOrder) - maxStoredJobs
+		for _, id := range s.jobOrder {
+			if excess > 0 {
+				if oldJob, ok := s.jobs[id]; ok {
+					oldJob.mu.Lock()
+					running := oldJob.snapshot.Status == "running"
+					oldJob.mu.Unlock()
+					if !running {
+						delete(s.jobs, id)
+						excess--
+						continue
+					}
+				} else {
+					excess--
+					continue
+				}
+			}
+			kept = append(kept, id)
 		}
+		s.jobOrder = kept
 	}
 	s.jobsMu.Unlock()
 
@@ -218,6 +234,23 @@ func (s *CredentialImportService) GetJob(id string) (CredentialImportJobSnapshot
 		return CredentialImportJobSnapshot{}, false
 	}
 	return job.cloneSnapshot(), true
+}
+
+func (s *CredentialImportService) ListJobs() []CredentialImportJobSnapshot {
+	s.jobsMu.Lock()
+	ordered := make([]*credentialImportJob, 0, len(s.jobOrder))
+	for i := len(s.jobOrder) - 1; i >= 0; i-- {
+		if job, ok := s.jobs[s.jobOrder[i]]; ok {
+			ordered = append(ordered, job)
+		}
+	}
+	s.jobsMu.Unlock()
+
+	result := make([]CredentialImportJobSnapshot, 0, len(ordered))
+	for _, job := range ordered {
+		result = append(result, job.cloneSnapshot())
+	}
+	return result
 }
 
 func (s *CredentialImportService) CancelJob(id string) (CredentialImportJobSnapshot, bool) {

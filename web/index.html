@@ -32,6 +32,12 @@
       <div class="mobile-bar" x-show="$store.app.nav" x-cloak>
         <label for="nav-drawer" class="btn btn-ghost btn-sm btn-square" aria-label="打开导航"><ui-icon name="menu"></ui-icon></label>
         <span class="brand-name">ChatGPT2API</span>
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-ghost btn-xs" x-show="$store.app.admin && $store.credJobs.primaryJob" @click="$store.credJobs.openJob()">
+          <span class="loading loading-spinner loading-xs" x-show="$store.credJobs.runningJobs.length"></span>
+          <ui-icon name="shield" class="icon-sm" x-show="!$store.credJobs.runningJobs.length"></ui-icon>
+          <span class="num" x-text="$store.credJobs.primaryJob ? `${$store.credJobs.primaryJob.completed}/${$store.credJobs.primaryJob.total}` : ''"></span>
+        </button>
       </div>
       <main class="main" id="view"></main>
     </div>
@@ -59,6 +65,22 @@
             </div>
           </template>
         </nav>
+
+        <template x-if="$store.app.admin && $store.credJobs.primaryJob">
+          <div class="sidebar-job" role="button" tabindex="0" @click="$store.credJobs.openJob($store.credJobs.primaryJob.id)" @keydown.enter.prevent="$store.credJobs.openJob($store.credJobs.primaryJob.id)">
+            <div class="row row-xs">
+              <span class="loading loading-spinner loading-xs shrink-0" x-show="$store.credJobs.runningJobs.length"></span>
+              <ui-icon name="circle-check" class="icon-sm text-success shrink-0" x-show="!$store.credJobs.runningJobs.length && $store.credJobs.primaryJob.status === 'completed'"></ui-icon>
+              <ui-icon name="circle-x" class="icon-sm text-danger shrink-0" x-show="!$store.credJobs.runningJobs.length && $store.credJobs.primaryJob.status === 'failed'"></ui-icon>
+              <ui-icon name="triangle-alert" class="icon-sm text-warning shrink-0" x-show="!$store.credJobs.runningJobs.length && $store.credJobs.primaryJob.status === 'canceled'"></ui-icon>
+              <span class="text-xs text-strong truncate grow" x-text="$store.credJobs.runningJobs.length > 1 ? `批量登录（${$store.credJobs.runningJobs.length} 个任务）` : ($store.credJobs.primaryJob.status === 'running' ? '账密批量登录' : '账密导入' + $store.credJobs.statusLabel($store.credJobs.primaryJob.status))"></span>
+              <span class="text-xs num text-muted shrink-0" x-text="`${$store.credJobs.primaryJob.completed}/${$store.credJobs.primaryJob.total}`"></span>
+              <button type="button" class="btn btn-ghost btn-xs btn-square shrink-0" aria-label="关闭提示" x-show="$store.credJobs.primaryJob.status !== 'running'" @click.stop="$store.credJobs.dismiss($store.credJobs.primaryJob.id)"><ui-icon name="x" class="icon-sm"></ui-icon></button>
+            </div>
+            <progress class="progress" :class="$store.credJobs.primaryJob.status === 'failed' ? 'progress-error' : 'progress-neutral'" :value="$store.credJobs.progress($store.credJobs.primaryJob)" max="100"></progress>
+            <div class="text-xs text-muted truncate num" x-text="$store.credJobs.activeSummary($store.credJobs.primaryJob)"></div>
+          </div>
+        </template>
 
         <div class="sidebar-foot">
           <span class="grow truncate text-muted" x-text="$store.app.session?.name || ($store.app.session?.role === 'admin' ? '管理员' : '用户')"></span>
@@ -148,6 +170,105 @@
           </div>
         </template>
       </div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
+  </dialog>
+
+  <!-- 账密登录后台任务进度弹窗 -->
+  <dialog class="modal" x-data x-effect="$store.credJobs.modalOpen ? $el.showModal() : $el.close()" @close="$store.credJobs.closeModal()">
+    <div class="modal-box modal-md vstack">
+      <template x-if="$store.credJobs.activeJob">
+        <div class="vstack">
+          <div class="modal-head">
+            <h3 class="modal-title">账密登录任务</h3>
+            <div class="row row-xs">
+              <span class="badge badge-sm badge-soft" :class="$store.credJobs.statusBadge($store.credJobs.activeJob.status)" x-text="$store.credJobs.statusLabel($store.credJobs.activeJob.status)"></span>
+              <span class="badge badge-sm badge-soft" x-text="$store.credJobs.activeJob.mode === 'codex' ? 'Codex OAuth' : 'ChatGPT Web'"></span>
+              <button type="button" class="btn btn-ghost btn-sm btn-square tooltip tooltip-left" :data-tip="$store.credJobs.activeJob.status === 'running' ? '后台运行' : '关闭'" aria-label="关闭" @click="$store.credJobs.closeModal()"><ui-icon name="x" class="icon-sm"></ui-icon></button>
+            </div>
+          </div>
+
+          <div class="row row-between row-wrap" x-show="$store.credJobs.jobs.length > 1">
+            <span class="text-xs text-muted">切换任务记录</span>
+            <ui-select x-model="$store.credJobs.activeId" @change="$store.credJobs.selectJob($event.detail)">
+              <template x-for="job in $store.credJobs.jobs" :key="job.id">
+                <option :value="job.id" x-text="`${$short(job.created_at)} · ${job.mode === 'codex' ? 'Codex' : 'Web'} · ${job.completed}/${job.total} (${$store.credJobs.statusLabel(job.status)})`"></option>
+              </template>
+            </ui-select>
+          </div>
+
+          <dl class="inline-stats">
+            <div>
+              <dt>总进度</dt>
+              <dd class="num text-strong" x-text="`${$store.credJobs.activeJob.completed} / ${$store.credJobs.activeJob.total} (${$store.credJobs.progress($store.credJobs.activeJob)}%)`"></dd>
+            </div>
+            <div>
+              <dt>成功入池</dt>
+              <dd class="num text-success text-strong" x-text="$store.credJobs.activeJob.succeeded"></dd>
+            </div>
+            <div>
+              <dt>执行 / 排队</dt>
+              <dd class="num" x-text="`${$store.credJobs.activeStats.running} / ${$store.credJobs.activeStats.queued}`"></dd>
+            </div>
+            <div>
+              <dt>失败 / 取消</dt>
+              <dd class="num" :class="($store.credJobs.activeJob.failed + $store.credJobs.activeJob.canceled) ? 'text-danger' : 'text-muted'" x-text="`${$store.credJobs.activeJob.failed} / ${$store.credJobs.activeJob.canceled}`"></dd>
+            </div>
+          </dl>
+
+          <progress class="progress" :class="$store.credJobs.activeJob.status === 'failed' ? 'progress-error' : 'progress-neutral'" :value="$store.credJobs.progress($store.credJobs.activeJob)" max="100"></progress>
+
+          <div class="row row-between row-wrap">
+            <div class="tabs tabs-box tabs-sm" role="tablist">
+              <button type="button" role="tab" class="tab" :class="{ 'tab-active': $store.credJobs.filterStatus === 'all' }" @click="$store.credJobs.filterStatus = 'all'">全部 (<span class="num" x-text="$store.credJobs.activeJob.total"></span>)</button>
+              <button type="button" role="tab" class="tab" :class="{ 'tab-active': $store.credJobs.filterStatus === 'running' }" @click="$store.credJobs.filterStatus = 'running'">进行中 (<span class="num" x-text="$store.credJobs.activeStats.running + $store.credJobs.activeStats.queued"></span>)</button>
+              <button type="button" role="tab" class="tab" :class="{ 'tab-active': $store.credJobs.filterStatus === 'succeeded' }" @click="$store.credJobs.filterStatus = 'succeeded'">成功 (<span class="num" x-text="$store.credJobs.activeJob.succeeded"></span>)</button>
+              <button type="button" role="tab" class="tab" :class="{ 'tab-active': $store.credJobs.filterStatus === 'failed' }" @click="$store.credJobs.filterStatus = 'failed'">失败 (<span class="num" x-text="$store.credJobs.activeJob.failed + $store.credJobs.activeJob.canceled"></span>)</button>
+            </div>
+            <span class="text-xs text-muted" x-show="$store.credJobs.activeJob.status === 'running'">关闭弹窗后任务将在后台继续运行</span>
+          </div>
+
+          <div class="table-wrap cred-job-table">
+            <table class="table table-xs">
+              <thead>
+                <tr><th>邮箱</th><th>代理</th><th>阶段</th><th>状态</th></tr>
+              </thead>
+              <tbody>
+                <template x-for="row in $store.credJobs.filteredActiveItems" :key="row.index">
+                  <tr>
+                    <td class="mono text-xs" x-text="row.email || '—'"></td>
+                    <td class="text-xs text-muted" x-text="row.proxy_name || '—'"></td>
+                    <td class="text-xs" x-text="row.stage_label || row.stage"></td>
+                    <td>
+                      <span class="badge badge-xs badge-soft" :class="$store.credJobs.itemBadge(row.status)" x-text="$store.credJobs.itemLabel(row.status)"></span>
+                      <div class="text-xs text-danger break-all" x-show="row.error" x-text="row.error"></div>
+                    </td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+            <div class="empty" x-show="!$store.credJobs.filteredActiveItems.length"><ui-icon name="list"></ui-icon><span>当前筛选下没有记录</span></div>
+          </div>
+
+          <div class="modal-action">
+            <template x-if="$store.credJobs.activeJob.status === 'running'">
+              <div class="row row-xs">
+                <button type="button" class="btn btn-sm btn-error btn-soft" :disabled="$store.credJobs.canceling[$store.credJobs.activeJob.id]" @click="$store.credJobs.cancel($store.credJobs.activeJob.id)">
+                  <span class="loading loading-spinner loading-xs" x-show="$store.credJobs.canceling[$store.credJobs.activeJob.id]"></span>取消任务
+                </button>
+                <button type="button" class="btn btn-sm btn-primary" @click="$store.credJobs.closeModal()">后台运行</button>
+              </div>
+            </template>
+            <template x-if="$store.credJobs.activeJob.status !== 'running'">
+              <div class="row row-xs">
+                <button type="button" class="btn btn-sm" x-show="$store.credJobs.failedRetryItems.length" @click="$store.credJobs.retryFailed($store.credJobs.activeJob.id)">重试失败项 (<span class="num" x-text="$store.credJobs.failedRetryItems.length"></span>)</button>
+                <button type="button" class="btn btn-sm" @click="$store.credJobs.continueImport()">继续导入</button>
+                <button type="button" class="btn btn-sm btn-primary" @click="$store.credJobs.closeModal()">关闭</button>
+              </div>
+            </template>
+          </div>
+        </div>
+      </template>
     </div>
     <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
   </dialog>
@@ -682,6 +803,34 @@
         <!-- 账号 -->
         <template x-if="tab === 'accounts'">
           <div class="vstack vstack-lg">
+            <template x-if="$store.credJobs.visibleJobs.length">
+              <div class="vstack vstack-sm">
+                <template x-for="job in $store.credJobs.visibleJobs" :key="job.id">
+                  <section class="panel vstack vstack-sm">
+                    <div class="row row-between row-wrap">
+                      <div class="row row-xs row-wrap">
+                        <span class="loading loading-spinner loading-xs" x-show="job.status === 'running'"></span>
+                        <span class="text-strong">账密批量登录</span>
+                        <span class="badge badge-sm badge-soft" :class="$store.credJobs.statusBadge(job.status)" x-text="$store.credJobs.statusLabel(job.status)"></span>
+                        <span class="badge badge-sm badge-soft" x-text="job.mode === 'codex' ? 'Codex OAuth' : 'ChatGPT Web'"></span>
+                        <span class="num text-xs text-muted" x-text="`${job.completed} / ${job.total} (${$store.credJobs.progress(job)}%)`"></span>
+                      </div>
+                      <div class="row row-xs">
+                        <button type="button" class="btn btn-sm" @click="$store.credJobs.openJob(job.id)">查看详情</button>
+                        <button type="button" class="btn btn-sm btn-error btn-soft" x-show="job.status === 'running'" :disabled="$store.credJobs.canceling[job.id]" @click="$store.credJobs.cancel(job.id)">取消任务</button>
+                        <button type="button" class="btn btn-ghost btn-sm btn-square tooltip tooltip-left" data-tip="关闭提示" aria-label="关闭提示" x-show="job.status !== 'running'" @click="$store.credJobs.dismiss(job.id)"><ui-icon name="x" class="icon-sm"></ui-icon></button>
+                      </div>
+                    </div>
+                    <progress class="progress" :class="job.status === 'failed' ? 'progress-error' : 'progress-neutral'" :value="$store.credJobs.progress(job)" max="100"></progress>
+                    <div class="row row-between row-wrap text-xs text-muted num">
+                      <span class="truncate" x-text="$store.credJobs.activeSummary(job)"></span>
+                      <span x-text="`成功 ${job.succeeded} · 失败 ${job.failed}${job.canceled ? ` · 取消 ${job.canceled}` : ''}`"></span>
+                    </div>
+                  </section>
+                </template>
+              </div>
+            </template>
+
             <template x-if="!summary">
               <div class="grid grid-4"><template x-for="i in 4"><div class="skeleton metric-skeleton"></div></template></div>
             </template>
@@ -999,9 +1148,10 @@
       <!-- 导入账号 -->
       <dialog class="modal" x-effect="imp.open ? $el.showModal() : $el.close()" @close="closeImport()">
         <div class="modal-box vstack" :class="{ 'modal-md': imp.method === 'credentials' }">
-          <div class="row modal-title">
-            <button type="button" class="btn btn-ghost btn-sm btn-square" aria-label="返回导入方式" x-show="imp.method !== 'menu' && !imp.credJob" @click="imp.method = 'menu'"><ui-icon name="arrow-left" class="icon-sm"></ui-icon></button>
-            <span x-text="importTitle"></span>
+          <div class="modal-head">
+            <button type="button" class="btn btn-ghost btn-sm btn-square" aria-label="返回导入方式" x-show="imp.method !== 'menu'" @click="imp.method = 'menu'"><ui-icon name="arrow-left" class="icon-sm"></ui-icon></button>
+            <h3 class="modal-title" x-text="importTitle"></h3>
+            <button type="button" class="btn btn-ghost btn-sm btn-square" aria-label="关闭" @click="closeImport()"><ui-icon name="x" class="icon-sm"></ui-icon></button>
           </div>
 
           <div class="vstack vstack-sm" x-show="imp.method === 'menu'">
@@ -1034,101 +1184,71 @@
                 <button type="button" class="btn btn-xs" @click="closeImport(); $go('/settings')">前往设置</button>
               </div>
 
-              <template x-if="!imp.credJob">
-                <div class="vstack">
-                  <div class="row row-between row-wrap">
-                    <div class="tabs tabs-box tabs-sm" role="tablist">
-                      <button type="button" role="tab" class="tab" :class="{ 'tab-active': imp.credMode === 'codex' }" @click="imp.credMode = 'codex'">Codex OAuth</button>
-                      <button type="button" role="tab" class="tab" :class="{ 'tab-active': imp.credMode === 'session' }" @click="imp.credMode = 'session'">ChatGPT Web</button>
-                    </div>
-                    <div class="tabs tabs-box tabs-sm" role="tablist">
-                      <button type="button" role="tab" class="tab" :class="{ 'tab-active': !imp.credBatch }" @click="imp.credBatch = false">单个导入</button>
-                      <button type="button" role="tab" class="tab" :class="{ 'tab-active': imp.credBatch }" @click="imp.credBatch = true">批量导入</button>
-                    </div>
-                  </div>
+              <div role="status" class="alert alert-soft alert-info" x-show="$store.credJobs.runningJobs.length">
+                <span class="loading loading-spinner loading-xs"></span>
+                <span class="grow num" x-text="`已有 ${$store.credJobs.runningJobs.length} 个登录任务在后台运行（当前 ${$store.credJobs.runningJobs[0]?.completed ?? 0} / ${$store.credJobs.runningJobs[0]?.total ?? 0}）`"></span>
+                <button type="button" class="btn btn-xs" @click="closeImport(); $store.credJobs.openJob($store.credJobs.runningJobs[0]?.id)">查看进度</button>
+              </div>
 
-                  <div class="grid" style="--cols: 2">
-                    <div class="field">
-                      <span class="field-label">代理分配<span class="tooltip field-help" data-tip="默认从代理池均衡分配健康节点并绑定到账号"><ui-icon name="info" class="icon-sm"></ui-icon></span></span>
-                      <ui-select class="block" x-model="imp.credProxyId">
-                        <option value="">自动从代理池分配（推荐）</option>
-                        <template x-for="p in enabledProxies" :key="p.id">
-                          <option :value="p.id" x-text="`${p.name || p.display_url} (已绑 ${p.bound_count})`"></option>
-                        </template>
-                      </ui-select>
-                    </div>
-                    <div class="field" x-show="imp.credMode === 'codex'">
-                      <span class="field-label">工作区策略</span>
-                      <ui-select class="block" x-model="imp.credPolicy">
-                        <option value="auto">自动（历史 / 组织优先）</option>
-                        <option value="prefer_organization">组织优先</option>
-                        <option value="prefer_personal">个人优先</option>
-                      </ui-select>
-                    </div>
+              <div class="vstack">
+                <div class="row row-between row-wrap">
+                  <div class="tabs tabs-box tabs-sm" role="tablist">
+                    <button type="button" role="tab" class="tab" :class="{ 'tab-active': imp.credMode === 'codex' }" @click="imp.credMode = 'codex'">Codex OAuth</button>
+                    <button type="button" role="tab" class="tab" :class="{ 'tab-active': imp.credMode === 'session' }" @click="imp.credMode = 'session'">ChatGPT Web</button>
                   </div>
-
-                  <div class="vstack" x-show="!imp.credBatch">
-                    <div class="field">
-                      <label class="field-label" for="cred-email">邮箱</label>
-                      <input id="cred-email" type="email" class="input input-sm" x-model="imp.credEmail" placeholder="account@example.com" autocomplete="off">
-                    </div>
-                    <div class="field">
-                      <label class="field-label" for="cred-password">密码</label>
-                      <label class="input input-sm">
-                        <input id="cred-password" class="grow mono" :type="imp.credShowPass ? 'text' : 'password'" x-model="imp.credPassword" placeholder="账号密码（不会自动裁剪空格）" autocomplete="new-password">
-                        <button type="button" class="btn btn-ghost btn-xs btn-square" @click="imp.credShowPass = !imp.credShowPass" :aria-label="imp.credShowPass ? '隐藏密码' : '显示密码'"><ui-icon :name="imp.credShowPass ? 'eye-off' : 'eye'" class="icon-sm"></ui-icon></button>
-                      </label>
-                    </div>
-                    <div class="field">
-                      <label class="field-label" for="cred-mfa">2FA 密钥（选填）<span class="tooltip field-help" data-tip="支持 Base32 TOTP 密钥（自动忽略空格与等号）或 otpauth:// 链接；无 2FA 请留空"><ui-icon name="info" class="icon-sm"></ui-icon></span></label>
-                      <input id="cred-mfa" class="input input-sm mono" x-model="imp.credMfa" placeholder="JBSWY3DPEHPK3PXP 或 otpauth://..." autocomplete="off">
-                    </div>
-                  </div>
-
-                  <div class="field" x-show="imp.credBatch">
-                    <div class="row row-between">
-                      <label class="field-label" for="cred-lines">批量账号列表<span class="text-subtle num" x-text="`已识别 ${parsedCredItems.valid.length} 条${parsedCredItems.invalid ? ` · ${parsedCredItems.invalid} 行格式有误` : ''}`"></span></label>
-                      <button type="button" class="btn btn-ghost btn-xs" @click="$refs.credTxt.click()"><ui-icon name="file-text" class="icon-sm"></ui-icon>读取 TXT</button>
-                    </div>
-                    <textarea id="cred-lines" class="textarea textarea-sm mono" rows="8" x-model="imp.credLines" placeholder="每行一条：邮箱----密码----2FA（无 2FA 可省略第 3 列，支持 ---- / | / Tab / : 分隔）"></textarea>
-                    <input type="file" accept=".txt,text/plain" hidden x-ref="credTxt" @change="readCredTxt($event)">
+                  <div class="tabs tabs-box tabs-sm" role="tablist">
+                    <button type="button" role="tab" class="tab" :class="{ 'tab-active': !imp.credBatch }" @click="imp.credBatch = false">单个导入</button>
+                    <button type="button" role="tab" class="tab" :class="{ 'tab-active': imp.credBatch }" @click="imp.credBatch = true">批量导入</button>
                   </div>
                 </div>
-              </template>
 
-              <template x-if="imp.credJob">
-                <div class="vstack">
+                <div class="grid" style="--cols: 2">
+                  <div class="field">
+                    <span class="field-label">代理分配<span class="tooltip field-help" data-tip="默认从代理池均衡分配健康节点并绑定到账号"><ui-icon name="info" class="icon-sm"></ui-icon></span></span>
+                    <ui-select class="block" x-model="imp.credProxyId">
+                      <option value="">自动从代理池分配（推荐）</option>
+                      <template x-for="p in enabledProxies" :key="p.id">
+                        <option :value="p.id" x-text="`${p.name || p.display_url} (已绑 ${p.bound_count})`"></option>
+                      </template>
+                    </ui-select>
+                  </div>
+                  <div class="field" x-show="imp.credMode === 'codex'">
+                    <span class="field-label">工作区策略</span>
+                    <ui-select class="block" x-model="imp.credPolicy">
+                      <option value="auto">自动（历史 / 组织优先）</option>
+                      <option value="prefer_organization">组织优先</option>
+                      <option value="prefer_personal">个人优先</option>
+                    </ui-select>
+                  </div>
+                </div>
+
+                <div class="vstack" x-show="!imp.credBatch">
+                  <div class="field">
+                    <label class="field-label" for="cred-email">邮箱</label>
+                    <input id="cred-email" type="email" class="input input-sm" x-model="imp.credEmail" placeholder="account@example.com" autocomplete="off">
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="cred-password">密码</label>
+                    <label class="input input-sm">
+                      <input id="cred-password" class="grow mono" :type="imp.credShowPass ? 'text' : 'password'" x-model="imp.credPassword" placeholder="账号密码（不会自动裁剪空格）" autocomplete="new-password">
+                      <button type="button" class="btn btn-ghost btn-xs btn-square" @click="imp.credShowPass = !imp.credShowPass" :aria-label="imp.credShowPass ? '隐藏密码' : '显示密码'"><ui-icon :name="imp.credShowPass ? 'eye-off' : 'eye'" class="icon-sm"></ui-icon></button>
+                    </label>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="cred-mfa">2FA 密钥（选填）<span class="tooltip field-help" data-tip="支持 Base32 TOTP 密钥（自动忽略空格与等号）或 otpauth:// 链接；无 2FA 请留空"><ui-icon name="info" class="icon-sm"></ui-icon></span></label>
+                    <input id="cred-mfa" class="input input-sm mono" x-model="imp.credMfa" placeholder="JBSWY3DPEHPK3PXP 或 otpauth://..." autocomplete="off">
+                  </div>
+                </div>
+
+                <div class="field" x-show="imp.credBatch">
                   <div class="row row-between">
-                    <div class="row row-xs">
-                      <span class="badge badge-sm badge-soft" :class="credJobStatusBadge(imp.credJob.status)" x-text="credJobStatusLabel(imp.credJob.status)"></span>
-                      <span class="badge badge-sm badge-soft" x-text="imp.credJob.mode === 'codex' ? 'Codex OAuth' : 'ChatGPT Web'"></span>
-                      <span class="num text-xs text-muted" x-text="`${imp.credJob.completed} / ${imp.credJob.total}`"></span>
-                    </div>
-                    <span class="text-xs text-muted num" x-text="`成功 ${imp.credJob.succeeded} · 失败 ${imp.credJob.failed} · 取消 ${imp.credJob.canceled}`"></span>
+                    <label class="field-label" for="cred-lines">批量账号列表<span class="text-subtle num" x-text="`已识别 ${parsedCredItems.valid.length} 条${parsedCredItems.invalid ? ` · ${parsedCredItems.invalid} 行格式有误` : ''}`"></span></label>
+                    <button type="button" class="btn btn-ghost btn-xs" @click="$refs.credTxt.click()"><ui-icon name="file-text" class="icon-sm"></ui-icon>读取 TXT</button>
                   </div>
-                  <progress class="progress" :class="imp.credJob.status === 'failed' ? 'progress-error' : 'progress-neutral'" :value="imp.credJob.total ? Math.round(imp.credJob.completed / imp.credJob.total * 100) : 0" max="100"></progress>
-                  <div class="table-wrap" style="max-height: 320px; overflow-y: auto">
-                    <table class="table table-xs">
-                      <thead>
-                        <tr><th>邮箱</th><th>代理</th><th>阶段</th><th>状态</th></tr>
-                      </thead>
-                      <tbody>
-                        <template x-for="row in imp.credJob.items" :key="row.index">
-                          <tr>
-                            <td class="mono text-xs" x-text="row.email || '—'"></td>
-                            <td class="text-xs text-muted" x-text="row.proxy_name || '—'"></td>
-                            <td class="text-xs" x-text="row.stage_label || row.stage"></td>
-                            <td>
-                              <span class="badge badge-xs badge-soft" :class="credItemBadge(row.status)" x-text="credItemLabel(row.status)"></span>
-                              <div class="text-xs text-danger break-all" x-show="row.error" x-text="row.error"></div>
-                            </td>
-                          </tr>
-                        </template>
-                      </tbody>
-                    </table>
-                  </div>
+                  <textarea id="cred-lines" class="textarea textarea-sm mono" rows="8" x-model="imp.credLines" placeholder="每行一条：邮箱----密码----2FA（无 2FA 可省略第 3 列，支持 ---- / | / Tab / : 分隔）"></textarea>
+                  <input type="file" accept=".txt,text/plain" hidden x-ref="credTxt" @change="readCredTxt($event)">
                 </div>
-              </template>
+              </div>
             </div>
           </template>
 
@@ -1209,22 +1329,8 @@
           </div>
 
           <div class="modal-action" x-show="imp.method === 'credentials'">
-            <template x-if="!imp.credJob">
-              <div class="row row-xs">
-                <button type="button" class="btn btn-sm" @click="closeImport()">取消</button>
-                <button type="button" class="btn btn-sm btn-primary" :disabled="imp.submitting || !canStartCredImport" @click="startCredImport()"><span class="loading loading-spinner loading-xs" x-show="imp.submitting"></span>开始登录导入</button>
-              </div>
-            </template>
-            <template x-if="imp.credJob && imp.credJob.status === 'running'">
-              <button type="button" class="btn btn-sm btn-error btn-soft" @click="cancelCredImport()">取消任务</button>
-            </template>
-            <template x-if="imp.credJob && imp.credJob.status !== 'running'">
-              <div class="row row-xs">
-                <button type="button" class="btn btn-sm" x-show="failedCredItems.length" @click="retryFailedCredImport()">重试失败项 (<span class="num" x-text="failedCredItems.length"></span>)</button>
-                <button type="button" class="btn btn-sm" @click="imp.credJob = null">继续导入</button>
-                <button type="button" class="btn btn-sm btn-primary" @click="closeImport()">完成</button>
-              </div>
-            </template>
+            <button type="button" class="btn btn-sm" @click="closeImport()">取消</button>
+            <button type="button" class="btn btn-sm btn-primary" :disabled="imp.submitting || !canStartCredImport" @click="startCredImport()"><span class="loading loading-spinner loading-xs" x-show="imp.submitting"></span>开始登录导入</button>
           </div>
         </div>
         <form method="dialog" class="modal-backdrop"><button>关闭</button></form>

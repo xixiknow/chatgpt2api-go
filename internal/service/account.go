@@ -285,6 +285,12 @@ func (s *AccountService) RefreshScheduled(ctx context.Context) error {
 			if item.Email == nil || *item.Email == "" {
 				continue
 			}
+			// Re-check latest DB state: s.Refresh above may have already auto-relogged this expiring account.
+			if current, err := s.repo.AccountByEmail(ctx, *item.Email); err == nil {
+				if current.Status != "异常" && !tokenExpiringWithin(current.AccessToken, expiringWindow) {
+					continue
+				}
+			}
 			_, _ = s.reloginHook(ctx, *item.Email)
 		}
 	}

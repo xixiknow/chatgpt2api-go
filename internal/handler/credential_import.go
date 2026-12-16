@@ -19,6 +19,7 @@ func NewCredentialImportHandler(svc *service.CredentialImportService) *Credentia
 
 func (h *CredentialImportHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.POST("/auth-service/test", h.testHealth)
+	router.GET("/accounts/import/credentials/jobs", h.listJobs)
 	router.POST("/accounts/import/credentials/jobs", h.startJob)
 	router.GET("/accounts/import/credentials/jobs/:id", h.getJob)
 	router.DELETE("/accounts/import/credentials/jobs/:id", h.cancelJob)
@@ -41,6 +42,10 @@ func (h *CredentialImportHandler) startJob(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"job": snap})
+}
+
+func (h *CredentialImportHandler) listJobs(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"jobs": h.service.ListJobs()})
 }
 
 func (h *CredentialImportHandler) getJob(c *gin.Context) {

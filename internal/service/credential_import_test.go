@@ -441,6 +441,12 @@ func TestCredentialImportWebSessionAndCodexOAuthEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected codex account saved: %#v", codexAcc)
 	}
 
+	// 2b. Test ListJobs returns newest-first order
+	listedJobs := credSvc.ListJobs()
+	if len(listedJobs) != 2 || listedJobs[0].ID != codexJob.ID || listedJobs[1].ID != webJob.ID {
+		t.Fatalf("expected newest-first jobs [%s, %s], got %#v", codexJob.ID, webJob.ID, listedJobs)
+	}
+
 	// 3. Test Auto-Relogin on expiring Web Session account
 	expiringJWT := makeSignedJWT("RS256", "rsa-1", map[string]any{
 		"exp": time.Now().Add(30 * time.Minute).Unix(),
@@ -458,6 +464,18 @@ func TestCredentialImportWebSessionAndCodexOAuthEndToEnd(t *testing.T) {
 	reloggedToken, err := accounts.RefreshToken(ctx, expiringJWT, false)
 	if err != nil || reloggedToken == expiringJWT {
 		t.Fatalf("expected auto relogin to produce fresh token: err=%v same=%v", err, reloggedToken == expiringJWT)
+	}
+
+	// 3b. Test RefreshScheduled refreshes expiring Web Session account at most once per cycle
+	if _, err := repo.UpdateAccount(ctx, "web@example.com", map[string]any{"access_token": expiringJWT, "status": "正常"}); err != nil {
+		t.Fatal(err)
+	}
+	beforeCalls := sessionCalls.Load()
+	if err := accounts.RefreshScheduled(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if delta := sessionCalls.Load() - beforeCalls; delta != 1 {
+		t.Fatalf("expected RefreshScheduled to relogin expiring Web account exactly once, got %d calls", delta)
 	}
 
 	// 4. Test immediate pause guard on password_rejected
