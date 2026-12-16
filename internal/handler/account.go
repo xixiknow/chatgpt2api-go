@@ -30,6 +30,7 @@ func (h *AccountHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.POST("/accounts", h.add)
 	router.DELETE("/accounts", h.delete)
 	router.POST("/accounts/update", h.update)
+	router.POST("/accounts/unbind-proxy", h.unbindProxy)
 	router.POST("/accounts/quota/refresh", h.refreshQuota)
 }
 
@@ -78,6 +79,20 @@ func (h *AccountHandler) delete(c *gin.Context) {
 	}
 	removed, err := h.service.Delete(c.Request.Context(), body.Tokens)
 	writeResult(c, gin.H{"removed": removed}, err)
+}
+
+func (h *AccountHandler) unbindProxy(c *gin.Context) {
+	var body UnbindAccountsProxyRequest
+	if err := c.ShouldBindJSON(&body); err != nil {
+		writeError(c, http.StatusBadRequest, errors.New("请求参数格式不正确"))
+		return
+	}
+	if !body.All && len(body.Tokens) == 0 && len(body.ProxyIDs) == 0 {
+		writeError(c, http.StatusBadRequest, errors.New("请选择要取消绑定代理的账号或代理节点"))
+		return
+	}
+	unbound, err := h.service.UnbindProxy(c.Request.Context(), body.Tokens, body.ProxyIDs, body.All)
+	writeResult(c, gin.H{"unbound": unbound}, err)
 }
 
 func (h *AccountHandler) update(c *gin.Context) {
@@ -266,6 +281,13 @@ type AccountResponse struct {
 // DeleteAccountsRequest contains the access tokens of accounts to remove.
 type DeleteAccountsRequest struct {
 	Tokens []string `json:"tokens" binding:"required"`
+}
+
+// UnbindAccountsProxyRequest clears proxy bindings for selected accounts, proxy nodes, or all bound accounts.
+type UnbindAccountsProxyRequest struct {
+	Tokens   []string `json:"tokens"`
+	ProxyIDs []string `json:"proxy_ids"`
+	All      bool     `json:"all"`
 }
 
 type AccountQuotaRequest struct {

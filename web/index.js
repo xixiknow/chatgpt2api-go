@@ -1443,6 +1443,17 @@ Alpine.data("accounts", () => {
       return this.items.length > 0 && this.selected.length === this.items.length;
     },
 
+    get selectedBoundTokens() {
+      const picked = new Set(this.selected);
+      return this.items
+        .filter((item) => picked.has(item.access_token) && (item.proxy_id || item.proxy))
+        .map((item) => item.access_token);
+    },
+
+    get selectedBoundCount() {
+      return this.selectedBoundTokens.length;
+    },
+
     resetText(value) {
       if (!value) return "—";
       const seconds = dayjs(value).diff(dayjs(), "second");
@@ -1458,6 +1469,48 @@ Alpine.data("accounts", () => {
       this.busy = "delete";
       try {
         await api("/api/accounts", { method: "DELETE", body: { tokens } });
+        await this.loadAccounts();
+      } catch (error) {
+        toast(error.message);
+      } finally {
+        this.busy = "";
+      }
+    },
+
+    async unbindProxySelected() {
+      const tokens = this.selectedBoundTokens;
+      if (!tokens.length) return;
+      if (!await confirmDialog({
+        title: `取消所选 ${tokens.length} 个账号的代理绑定`,
+        text: "清除绑定后，这些账号将不再走独立/代理池节点，改按全局代理或直连访问上游。",
+        ok: "取消绑定",
+        danger: false,
+      })) return;
+      this.busy = "unbind";
+      try {
+        const res = await api("/api/accounts/unbind-proxy", { method: "POST", body: { tokens } });
+        toast(`已取消 ${res.unbound} 个账号的代理绑定`, "info");
+        await this.loadAccounts();
+      } catch (error) {
+        toast(error.message);
+      } finally {
+        this.busy = "";
+      }
+    },
+
+    async unbindProxyAll() {
+      const count = this.summary?.proxy_bound || 0;
+      if (!count) return;
+      if (!await confirmDialog({
+        title: `解绑全部 ${count} 个账号的代理`,
+        text: "将清除全部账号已绑定的代理池节点与自定义代理地址，不会删除代理池中的节点。",
+        ok: "全部解绑",
+        danger: false,
+      })) return;
+      this.busy = "unbind";
+      try {
+        const res = await api("/api/accounts/unbind-proxy", { method: "POST", body: { all: true } });
+        toast(`已取消 ${res.unbound} 个账号的代理绑定`, "info");
         await this.loadAccounts();
       } catch (error) {
         toast(error.message);
@@ -2721,6 +2774,31 @@ Alpine.data("proxies", () => ({
     try {
       const res = await api(`/api/proxies/${item.id}/rebind`, { method: "POST", body: {} });
       toast(`已迁移 ${res.moved} 个账号到 ${res.target_name}`, "info");
+      await this.load();
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      this.busy = "";
+    }
+  },
+
+  get selectedBoundCount() {
+    const picked = new Set(this.selected);
+    return (this.items || []).reduce((sum, item) => sum + (picked.has(item.id) ? (item.bound_count || 0) : 0), 0);
+  },
+
+  async unbindAccounts(proxyIds, title) {
+    if (!proxyIds?.length) return;
+    if (!await confirmDialog({
+      title,
+      text: "仅解除账号与代理节点的绑定关系，不会删除代理节点或账号。",
+      ok: "确认解绑",
+      danger: false,
+    })) return;
+    this.busy = "unbind";
+    try {
+      const res = await api("/api/accounts/unbind-proxy", { method: "POST", body: { proxy_ids: proxyIds } });
+      toast(`已解绑 ${res.unbound} 个账号`, "info");
       await this.load();
     } catch (error) {
       toast(error.message);

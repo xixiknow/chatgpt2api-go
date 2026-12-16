@@ -124,6 +124,32 @@ func (s *AccountService) Delete(ctx context.Context, tokens []string) (int64, er
 	return removed, err
 }
 
+func (s *AccountService) UnbindProxy(ctx context.Context, tokens []string, proxyIDs []string, all bool) (int64, error) {
+	emails := make([]string, 0, len(tokens))
+	for _, token := range tokens {
+		if email := tokenEmail(token); email != "" {
+			emails = append(emails, email)
+		}
+	}
+	cleanProxyIDs := make([]string, 0, len(proxyIDs))
+	for _, id := range proxyIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			cleanProxyIDs = append(cleanProxyIDs, trimmed)
+		}
+	}
+	updated, err := s.repo.UnbindAccountsProxy(ctx, emails, cleanProxyIDs, all)
+	if err == nil && updated > 0 && s.logs != nil {
+		scope := "selected"
+		if all {
+			scope = "all"
+		} else if len(cleanProxyIDs) > 0 {
+			scope = "proxy_ids"
+		}
+		s.logs.AccountEvent("批量取消代理绑定", "success", map[string]any{"unbound": updated, "scope": scope})
+	}
+	return updated, err
+}
+
 func (s *AccountService) Update(ctx context.Context, token string, values map[string]any) (repository.Account, error) {
 	return s.repo.UpdateAccount(ctx, tokenEmail(token), values)
 }

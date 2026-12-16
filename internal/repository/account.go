@@ -187,6 +187,23 @@ func (r *Repository) DeleteAccounts(ctx context.Context, emails []string) (int64
 	return result.RowsAffected, result.Error
 }
 
+func (r *Repository) UnbindAccountsProxy(ctx context.Context, emails []string, proxyIDs []string, all bool) (int64, error) {
+	db := r.db.WithContext(ctx).Model(&Account{})
+	switch {
+	case all:
+		res := db.Where("proxy_id <> '' OR proxy <> ''").Updates(map[string]any{"proxy_id": "", "proxy": ""})
+		return res.RowsAffected, res.Error
+	case len(proxyIDs) > 0:
+		res := db.Where("proxy_id IN ?", proxyIDs).Update("proxy_id", "")
+		return res.RowsAffected, res.Error
+	case len(emails) > 0:
+		res := db.Where("email IN ? AND (proxy_id <> '' OR proxy <> '')", emails).Updates(map[string]any{"proxy_id": "", "proxy": ""})
+		return res.RowsAffected, res.Error
+	default:
+		return 0, nil
+	}
+}
+
 func (r *Repository) UpdateAccount(ctx context.Context, email string, values map[string]any) (Account, error) {
 	result := r.db.WithContext(ctx).Model(&Account{}).Where("email = ?", email).Updates(values)
 	if result.Error != nil {
@@ -406,7 +423,11 @@ func (r *Repository) AccountSummary(ctx context.Context) (map[string]int64, erro
 	if err := r.db.WithContext(ctx).Model(&Account{}).Select("coalesce(sum(image_inflight), 0)").Scan(&inflight).Error; err != nil {
 		return nil, err
 	}
-	result := map[string]int64{"total": 0, "active": 0, "limited": 0, "abnormal": 0, "disabled": 0, "quota": 0, "inflight": inflight}
+	var proxyBound int64
+	if err := r.db.WithContext(ctx).Model(&Account{}).Where("proxy_id <> '' OR proxy <> ''").Count(&proxyBound).Error; err != nil {
+		return nil, err
+	}
+	result := map[string]int64{"total": 0, "active": 0, "limited": 0, "abnormal": 0, "disabled": 0, "quota": 0, "inflight": inflight, "proxy_bound": proxyBound}
 	for _, row := range rows {
 		result["total"] += row.Count
 		switch row.Status {
